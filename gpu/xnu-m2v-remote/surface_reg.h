@@ -12,6 +12,7 @@ struct sv_tex_ref {
     uint32_t     width;
     uint32_t     height;
     uint64_t     pixel_format;
+    uint64_t     vram_bytes; /* charged once on owning allocation; 0 for aliased views/imports */
     int          refs;
 };
 

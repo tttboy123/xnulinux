@@ -15,6 +15,7 @@ gen_rename.h
 gen_switch.inc
 xm2v-server-asan
 xm2v-guestd
+xm2v-poold
 libxm2v_quic.h
 t4-mux
 t5-surface
@@ -23,3 +24,5 @@ t7-client-direct
 t8-nvenc-e2e
 t9-quic-hol
 t10-chan-e2e
+t11-quota-hang
+/webrtc-probe

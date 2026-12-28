@@ -1,0 +1,32 @@
+[Unit]
+Description=xnu-m2v v8 Multi-Tenant Remote GPU Pool Daemon
+After=network-online.target nvidia-persistenced.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/xm2v-pool/xm2v-poold \
+  --listen 0.0.0.0:19580 \
+  --bind-host 0.0.0.0 \
+  --port-start 20000 \
+  --port-end 21000 \
+  --worker-bin /opt/xm2v-pool/xm2v-server \
+  --vulkan-loader /usr/lib/x86_64-linux-gnu/libvulkan.so.1 \
+  --quic-lib /opt/xm2v-pool/libxm2v_quic.so \
+  --icd /usr/share/vulkan/icd.d/nvidia_icd.json \
+  --base-cache /var/lib/xm2v-pool/shader-cache/base/current \
+  --state-dir /var/lib/xm2v-pool \
+  --transport quic \
+  --gpus 1 \
+  --gpu-vram-mb 22000 \
+  --delta-cache-max-mb 128 \
+  --webrtc-enabled=true \
+  --webrtc-udp-port 50050
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+KillMode=mixed
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

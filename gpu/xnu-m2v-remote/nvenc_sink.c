@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "nvenc_sink.h"
+#include "quota.h"
 #include "proto.h"
 #include "xnu_m2v_server.h"
 
@@ -162,6 +163,7 @@ struct sink_state {
     bool     force_idr;
 
     Xm2vExportRing *ring;
+    uint64_t ring_vram_bytes;
     Xm2vExportSlotInfo slot_info[RING_SLOTS];
     uint32_t slot_cursor;
     uint8_t *mock_buf;
@@ -355,6 +357,10 @@ static void release_ring_locked(void) {
     if (g_sink.ring) {
         xm2v_export_ring_release(g_sink.ring);
         g_sink.ring = NULL;
+    }
+    if (g_sink.ring_vram_bytes) {
+        vram_quota_free(g_sink.ring_vram_bytes);
+        g_sink.ring_vram_bytes = 0;
     }
     free(g_sink.mock_buf);
     g_sink.mock_buf = NULL;
@@ -626,9 +632,18 @@ static bool alloc_ring_locked(Xm2vDevice *dev, uint32_t w, uint32_t h, uint32_t 
         xm2v_export_ring_release(g_sink.ring);
         g_sink.ring = NULL;
     }
+    if (g_sink.ring_vram_bytes) {
+        vram_quota_free(g_sink.ring_vram_bytes);
+        g_sink.ring_vram_bytes = 0;
+    }
 
+    uint64_t ring_bytes = (uint64_t)w * (uint64_t)h * 4ull * RING_SLOTS;
+    if (!vram_quota_try_alloc(ring_bytes)) return false;
     Xm2vExportRing *ring = xm2v_export_ring_new(dev, w, h, RING_SLOTS);
-    if (!ring) return false;
+    if (!ring) {
+        vram_quota_free(ring_bytes);
+        return false;
+    }
 
     uint32_t all_ext = 1;
     for (int i = 0; i < RING_SLOTS; i++) {
@@ -643,12 +658,30 @@ static bool alloc_ring_locked(Xm2vDevice *dev, uint32_t w, uint32_t h, uint32_t 
                 if (g_sink.slot_info[j].sem_done_fd >= 0) { close(g_sink.slot_info[j].sem_done_fd); g_sink.slot_info[j].sem_done_fd = -1; }
             }
             xm2v_export_ring_release(ring);
+            vram_quota_free(ring_bytes);
             return false;
         }
         if (!g_sink.slot_info[i].external_ok) all_ext = 0;
     }
 
+    uint64_t actual_bytes = 0;
+    for (int i = 0; i < RING_SLOTS; i++) actual_bytes += g_sink.slot_info[i].mem_size;
+    if (actual_bytes > ring_bytes) {
+        if (!vram_quota_try_alloc(actual_bytes - ring_bytes)) {
+            for (int j = 0; j < RING_SLOTS; j++) {
+                if (g_sink.slot_info[j].mem_fd >= 0) { close(g_sink.slot_info[j].mem_fd); g_sink.slot_info[j].mem_fd = -1; }
+                if (g_sink.slot_info[j].sem_ready_fd >= 0) { close(g_sink.slot_info[j].sem_ready_fd); g_sink.slot_info[j].sem_ready_fd = -1; }
+                if (g_sink.slot_info[j].sem_done_fd >= 0) { close(g_sink.slot_info[j].sem_done_fd); g_sink.slot_info[j].sem_done_fd = -1; }
+            }
+            xm2v_export_ring_release(ring);
+            vram_quota_free(ring_bytes);
+            return false;
+        }
+        ring_bytes = actual_bytes;
+    }
+
     g_sink.ring = ring;
+    g_sink.ring_vram_bytes = ring_bytes;
     g_sink.width = w;
     g_sink.height = h;
     g_sink.external_ok = all_ext;

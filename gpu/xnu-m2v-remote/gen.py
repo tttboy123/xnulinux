@@ -126,7 +126,11 @@ for ret, name, params in protos:
     call = f'{name}({", ".join(args)})'
     s.append(f'    if (P.bad) {{ sv_short(cl, h.op); {"sv_clear(cl, nid); " if isnew else ""}{"sv_answer_u64(cl, h.req, 0); " if sync else ""}break; }}')
     if isnew:
-        if rbase == 'Xm2vTexture':
+        if name == 'xm2v_texture_new':
+            s.append(f'    uint64_t qbytes = vram_estimate_texture_bytes(a1);')
+            s.append(f'    if (!vram_quota_try_alloc(qbytes)) {{ sv_record_err(cl, "VRAM quota exceeded"); sv_clear(cl, nid); break; }}')
+            s.append(f'    Xm2vTexture *o = {call}; if (!o) {{ vram_quota_free(qbytes); sv_set_tex(cl, nid, NULL); sv_fail(cl, h.op); }} else sv_set_tex_accounted(cl, nid, o, qbytes);')
+        elif rbase == 'Xm2vTexture':
             s.append(f'    Xm2vTexture *o = {call}; sv_set_tex(cl, nid, o); if (!o) sv_fail(cl, h.op);')
         else:
             s.append(f'    void *o = {call}; sv_set(cl, nid, o, K_{rbase}); if (!o) sv_fail(cl, h.op);')

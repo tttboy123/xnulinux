@@ -54,7 +54,11 @@ enum xm2v_ctrl_op {
     CTRL_SCREENSHOT_REQ   = 5,
     CTRL_SET_MODE         = 6,
     CTRL_STATS_REQ        = 7,
+    CTRL_SET_QUOTA        = 8,
+    CTRL_INJECT_HANG      = 9,
 };
+
+#define XM2V_EXIT_GPU_HANG 86 /* Deterministic exit code when GPU Hang circuit breaker trips */
 
 struct xm2v_ctrl_hdr {
     uint32_t op;
@@ -154,6 +158,15 @@ struct xm2v_ctrl_set_mode {
     uint64_t flags;
 };
 
+struct xm2v_ctrl_set_quota {
+    uint64_t vram_quota_bytes; /* 0 = unlimited */
+};
+
+struct xm2v_ctrl_inject_hang {
+    uint32_t count;
+    uint32_t pad;
+};
+
 struct xm2v_ctrl_stats {
     uint64_t sandbox_id;
     uint32_t active_clients;
@@ -176,6 +189,14 @@ struct xm2v_ctrl_stats {
     uint64_t shader_driver_loads;
     uint64_t last_frame_crc;
     uint64_t shared_events_active;
+    /* Phase 3: per-sandbox VRAM quota & GPU Hang circuit breaker telemetry */
+    uint64_t vram_used_bytes;
+    uint64_t vram_quota_bytes;
+    uint64_t vram_peak_bytes;
+    uint64_t vram_quota_rejects;
+    uint64_t hang_trips;
+    uint32_t circuit_tripped;
+    uint32_t pad_p3;
 };
 
 #endif /* XM2V_MUX_H */

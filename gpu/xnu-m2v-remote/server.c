@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,6 +28,7 @@
 #include "xnu_m2v_server.h"
 #include "proto.h"
 #include "surface_reg.h"
+#include "quota.h"
 #include "nvenc_sink.h"
 #include "screenshot.h"
 #include "quic_dl.h"
@@ -38,6 +40,7 @@ struct sbuf {
     Xm2vBuffer *buf;
     uint8_t *mem;
     uint64_t len, opts, *hash;
+    uint64_t vram_bytes;
     int refs;
     bool released;
 };
@@ -93,6 +96,7 @@ struct sv_parse {
 };
 
 static int net_fd = -1;
+static int g_tcp_ls = -1;
 static bool net_closed = false;
 static bool g_use_quic = false;
 static struct xm2v_quic_api g_qapi;
@@ -111,6 +115,43 @@ static _Atomic uint32_t g_total_clients_opened = 0;
 static _Atomic uint64_t g_next_client_instance = 0;
 static _Atomic unsigned long st_msgs = 0, st_bytes = 0, st_answers = 0, st_fail = 0;
 static bool stats_on = false;
+
+/* Phase 3: GPU Hang / Fence timeout circuit breaker & out-of-band management Unix socket */
+static uint64_t g_hang_timeout_ms = 5000;
+static uint32_t g_hang_threshold = 3;
+static bool g_enable_test_hooks = false;
+static const char *g_mgmt_sock_path = NULL;
+static int g_mgmt_ls = -1;
+static pthread_t g_mgmt_th;
+static bool g_mgmt_started = false;
+static _Atomic uint64_t g_hang_trips = 0;
+static _Atomic uint32_t g_hang_consecutive = 0;
+static _Atomic bool g_circuit_tripped = false;
+
+static void *hard_exit_watchdog(void *unused) {
+    (void)unused;
+    usleep(500000); /* 500ms grace for orderly cleanup, then guaranteed exit 86 even if driver wedged */
+    _exit(XM2V_EXIT_GPU_HANG);
+    return NULL;
+}
+
+static void record_gpu_hang_event(const char *reason) {
+    uint64_t trips = atomic_fetch_add(&g_hang_trips, 1) + 1;
+    uint32_t consec = atomic_fetch_add(&g_hang_consecutive, 1) + 1;
+    fprintf(stderr, "[%d] GPU hang event #%llu (consecutive=%u/%u): %s\n",
+            getpid(), (unsigned long long)trips, consec, g_hang_threshold, reason ? reason : "timeout");
+    if (g_hang_threshold > 0 && consec >= g_hang_threshold) {
+        if (!atomic_exchange(&g_circuit_tripped, true)) {
+            fprintf(stderr, "[%d] [CIRCUIT-BREAKER] sandbox %llu tripped after %u GPU hangs; exiting %d for isolated respawn\n",
+                    getpid(), (unsigned long long)g_sandbox_id, consec, XM2V_EXIT_GPU_HANG);
+            pthread_t wt;
+            if (pthread_create(&wt, NULL, hard_exit_watchdog, NULL) == 0) pthread_detach(wt);
+            if (g_use_quic && g_qconn) g_qapi.close(g_qconn);
+            if (net_fd >= 0) shutdown(net_fd, SHUT_RDWR);
+            if (g_tcp_ls >= 0) shutdown(g_tcp_ls, SHUT_RDWR);
+        }
+    }
+}
 
 static pthread_mutex_t tx_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t pool_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -270,15 +311,22 @@ static bool sv_grow(struct sv_client *cl, uint64_t id) {
     if (id < cl->nobj) return true;
     size_t n = cl->nobj ? cl->nobj : 512;
     while (n <= id) n *= 2;
-    void **no = realloc(cl->obj, n * sizeof *no);
-    uint8_t *nk = realloc(cl->obj_kind, n * sizeof *nk);
-    struct sbuf **nb = realloc(cl->sbufs, n * sizeof *nb);
-    struct sarg *na = realloc(cl->sargs, n * sizeof *na);
-    if (!no || !nk || !nb || !na) return false;
-    memset(no + cl->nobj, 0, (n - cl->nobj) * sizeof *no);
-    memset(nk + cl->nobj, 0, (n - cl->nobj) * sizeof *nk);
-    memset(nb + cl->nobj, 0, (n - cl->nobj) * sizeof *nb);
-    memset(na + cl->nobj, 0, (n - cl->nobj) * sizeof *na);
+    /* Allocate all 4 arrays transactionally so partial OOM never leaves dangling pointers */
+    void **no = calloc(n, sizeof *no);
+    uint8_t *nk = calloc(n, sizeof *nk);
+    struct sbuf **nb = calloc(n, sizeof *nb);
+    struct sarg *na = calloc(n, sizeof *na);
+    if (!no || !nk || !nb || !na) {
+        free(no); free(nk); free(nb); free(na);
+        return false;
+    }
+    if (cl->nobj) {
+        memcpy(no, cl->obj, cl->nobj * sizeof *no);
+        memcpy(nk, cl->obj_kind, cl->nobj * sizeof *nk);
+        memcpy(nb, cl->sbufs, cl->nobj * sizeof *nb);
+        memcpy(na, cl->sargs, cl->nobj * sizeof *na);
+    }
+    free(cl->obj); free(cl->obj_kind); free(cl->sbufs); free(cl->sargs);
     cl->obj = no; cl->obj_kind = nk; cl->sbufs = nb; cl->sargs = na; cl->nobj = n;
     return true;
 }
@@ -297,11 +345,30 @@ static void sv_set_tex_ref(struct sv_client *cl, uint64_t id, struct sv_tex_ref 
     sv_set(cl, id, r, r ? K_Xm2vTexture : K_NONE);
 }
 
-static void sv_set_tex(struct sv_client *cl, uint64_t id, Xm2vTexture *t) {
-    if (!t) { sv_set(cl, id, NULL, K_NONE); return; }
+static void sv_set_tex_accounted(struct sv_client *cl, uint64_t id, Xm2vTexture *t, uint64_t vram_bytes) {
+    if (!t) {
+        if (vram_bytes) vram_quota_free(vram_bytes);
+        sv_set(cl, id, NULL, K_NONE);
+        return;
+    }
+    if (!sv_grow(cl, id)) {
+        xm2v_texture_release(t);
+        if (vram_bytes) vram_quota_free(vram_bytes);
+        return;
+    }
     struct sv_tex_ref *r = sv_tex_ref_new(t, 0, 0, 0);
-    if (!r) { xm2v_texture_release(t); sv_set(cl, id, NULL, K_NONE); return; }
+    if (!r) {
+        xm2v_texture_release(t);
+        if (vram_bytes) vram_quota_free(vram_bytes);
+        sv_set(cl, id, NULL, K_NONE);
+        return;
+    }
+    r->vram_bytes = vram_bytes;
     sv_set_tex_ref(cl, id, r);
+}
+
+static void sv_set_tex(struct sv_client *cl, uint64_t id, Xm2vTexture *t) {
+    sv_set_tex_accounted(cl, id, t, 0);
 }
 
 static void sv_clear(struct sv_client *cl, uint64_t id) {
@@ -335,7 +402,12 @@ static uint64_t page_len(const struct sbuf *b, uint64_t p) { uint64_t o = p * XR
 
 static void sbuf_unref(struct sbuf *b) { /* called under cl->buf_mu */
     if (--b->refs > 0) return;
-    if (b->released) { xm2v_buffer_release(b->buf); free(b->hash); free(b); }
+    if (b->released) {
+        if (b->vram_bytes) vram_quota_free(b->vram_bytes);
+        xm2v_buffer_release(b->buf);
+        free(b->hash);
+        free(b);
+    }
 }
 
 static void changed_pages(uint64_t id, struct sbuf *b, uint8_t **out, size_t *n, size_t *cap) {
@@ -358,7 +430,8 @@ static void answer_status(struct sv_client *cl, uint64_t req, Xm2vCommandBuffer 
     uint8_t *out = NULL; size_t n = 0, cap = 0;
     pthread_mutex_lock(&cl->buf_mu);
     for (uint64_t i = 0; i < nb; i++) {
-        if (!bufs[i]->released && (waited || head[0] >= 4)) changed_pages(ids[i], bufs[i], &out, &n, &cap);
+        /* Only read back changed pages after confirmed completion (status >= 4), never on hang timeout */
+        if (!bufs[i]->released && head[0] >= 4) changed_pages(ids[i], bufs[i], &out, &n, &cap);
         sbuf_unref(bufs[i]);
     }
     pthread_mutex_unlock(&cl->buf_mu);
@@ -381,8 +454,27 @@ static void *wait_thread(void *p) {
     struct wait_job *j = p;
     struct sv_client *cl = j->cl;
     if (j->cb) {
-        xm2v_command_buffer_wait_until_completed(j->cb, j->timeout);
-        answer_status(cl, j->req, j->cb, j->ids, j->bufs, j->nb, true);
+        /* Bounded fence polling: never hang indefinitely when client passes timeout == 0 */
+        uint64_t slice = g_hang_timeout_ms ? g_hang_timeout_ms : 5000;
+        uint64_t rem = j->timeout;
+        bool unlimited = (j->timeout == 0);
+        uint32_t st = 0;
+        for (;;) {
+            uint64_t step = (!unlimited && rem < slice) ? rem : slice;
+            xm2v_command_buffer_wait_until_completed(j->cb, step);
+            st = xm2v_command_buffer_status(j->cb);
+            if (st >= 4) break;
+            if (step >= slice) {
+                record_gpu_hang_event("command buffer fence wait exceeded hang_timeout_ms");
+                if (atomic_load(&g_circuit_tripped)) break;
+            }
+            if (!unlimited) {
+                if (rem <= step) break;
+                rem -= step;
+            }
+        }
+        if (st == 4) atomic_store(&g_hang_consecutive, 0);
+        answer_status(cl, j->req, j->cb, j->ids, j->bufs, j->nb, st >= 4);
     } else {
         sv_answer_u64(cl, j->req, xm2v_shared_event_wait_until(j->ev, j->value, j->timeout));
     }
@@ -580,19 +672,33 @@ static void dispatch_msg(struct sv_client *cl, const struct xr_hdr *hp, uint8_t 
         uint64_t nid = sv_u64(&P, &m), dev = sv_u64(&P, &m), len = sv_u64(&P, &m), opts = sv_u64(&P, &m), aligned = sv_u64(&P, &m), has = sv_u64(&P, &m);
         void *d = sv_obj(cl, dev);
         if (has && sv_left(&P, m) < len) P.bad = true;
-        Xm2vBuffer *b = !d || P.bad || nid >= SV_MAX_ID ? NULL :
-            aligned ? xm2v_buffer_new_page_aligned(d, len, opts, has ? m : NULL) :
-                      xm2v_buffer_new(d, len, opts, has ? m : NULL);
-        sv_set(cl, nid, b, K_Xm2vBuffer);
-        if (!b) { sv_fail(cl, h.op); break; }
+        if (!d || P.bad || nid >= SV_MAX_ID || !sv_grow(cl, nid)) { sv_clear(cl, nid); sv_fail(cl, h.op); break; }
+        if (!vram_quota_try_alloc(len)) {
+            sv_record_err(cl, "VRAM quota exceeded");
+            sv_clear(cl, nid);
+            break;
+        }
+        Xm2vBuffer *b = aligned ? xm2v_buffer_new_page_aligned(d, len, opts, has ? m : NULL) :
+                                  xm2v_buffer_new(d, len, opts, has ? m : NULL);
+        if (!b) { vram_quota_free(len); sv_clear(cl, nid); sv_fail(cl, h.op); break; }
         struct sbuf *s = calloc(1, sizeof *s);
-        s->buf = b; s->len = len; s->opts = opts; s->refs = 1;
-        s->mem = ((opts >> 4) & 15) == 2 ? NULL : xm2v_buffer_contents(b);
+        uint8_t *mem = ((opts >> 4) & 15) == 2 ? NULL : xm2v_buffer_contents(b);
+        uint64_t *hash = (s && mem) ? malloc((size_t)pages(len) * 8) : NULL;
+        if (!s || (mem && !hash)) {
+            free(hash); free(s);
+            xm2v_buffer_release(b);
+            vram_quota_free(len);
+            sv_clear(cl, nid);
+            sv_record_err(cl, "out of host memory for buffer metadata");
+            break;
+        }
+        s->buf = b; s->len = len; s->opts = opts; s->vram_bytes = len; s->refs = 1;
+        s->mem = mem; s->hash = hash;
         if (s->mem) {
             if (!has) memset(s->mem, 0, (size_t)len);
-            s->hash = malloc((size_t)pages(len) * 8);
             for (uint64_t i = 0, np = pages(len); i < np; i++) s->hash[i] = xr_hash(s->mem + i * XR_PAGE, page_len(s, i));
         }
+        sv_set(cl, nid, b, K_Xm2vBuffer);
         cl->sbufs[nid] = s;
         break;
     }
@@ -920,9 +1026,30 @@ static void dispatch_msg(struct sv_client *cl, const struct xr_hdr *hp, uint8_t 
     }
 }
 
-/* ---- Control-plane handler (client_id == 0, MUX_CTRL) ---- */
+/* ---- Control-plane handler (client_id == 0 MUX_CTRL or dedicated --mgmt-sock) ---- */
 
-static void handle_ctrl(const uint8_t *buf, size_t len) {
+static bool write_all_fd(int fd, const void *buf, size_t n) {
+    const uint8_t *p = buf;
+    while (n) {
+        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        p += w; n -= (size_t)w;
+    }
+    return true;
+}
+
+static void reply_ctrl(int mgmt_fd, const struct xm2v_ctrl_ans *ans, const void *a, size_t an, const void *b, size_t bn) {
+    if (mgmt_fd >= 0) {
+        write_all_fd(mgmt_fd, ans, sizeof *ans);
+        if (an) write_all_fd(mgmt_fd, a, an);
+        if (bn) write_all_fd(mgmt_fd, b, bn);
+    } else {
+        sv_send_mux(0, MUX_CTRL, ans, sizeof *ans, a, an, b, bn);
+    }
+}
+
+static void handle_ctrl_ex(int mgmt_fd, const uint8_t *buf, size_t len) {
     if (len < sizeof(struct xm2v_ctrl_hdr)) return;
     struct xm2v_ctrl_hdr ch;
     memcpy(&ch, buf, sizeof ch);
@@ -935,6 +1062,7 @@ static void handle_ctrl(const uint8_t *buf, size_t len) {
     switch (ch.op) {
     case CTRL_STREAM_START: {
         if (ch.len < sizeof(struct xm2v_ctrl_stream_start)) { ans.status = -EINVAL; break; }
+        if (!g_dev) { ans.status = -EAGAIN; break; }
         struct xm2v_ctrl_stream_start req; memcpy(&req, body, sizeof req);
         struct xm2v_ctrl_stream_start_ans sa; memset(&sa, 0, sizeof sa);
         uint64_t pseq = 0;
@@ -943,11 +1071,15 @@ static void handle_ctrl(const uint8_t *buf, size_t len) {
         ans.status = nvenc_sink_start(g_dev, &req, dw, dh, &sa);
         if (ans.status == 0) {
             ans.len = sizeof sa;
-            sv_send_mux(0, MUX_CTRL, &ans, sizeof ans, &sa, sizeof sa, NULL, 0);
-            if (pt) { nvenc_sink_on_present(g_dev, pt->tex, dw, dh, pseq, 0); sv_tex_ref_release(pt); }
+            reply_ctrl(mgmt_fd, &ans, &sa, sizeof sa, NULL, 0);
+            /* Immediately push cached desktop frame as IDR so static/idle desktops show frame 1 in <15ms */
+            if (pt) {
+                nvenc_sink_on_present(g_dev, pt->tex, dw, dh, pseq, 0);
+                sv_tex_ref_release(pt);
+            }
             return;
-        if (pt) sv_tex_ref_release(pt);
         }
+        if (pt) sv_tex_ref_release(pt);
         break;
     }
     case CTRL_STREAM_HEARTBEAT: {
@@ -957,7 +1089,7 @@ static void handle_ctrl(const uint8_t *buf, size_t len) {
         ans.status = nvenc_sink_heartbeat(&req, &ha);
         if (ans.status == 0) {
             ans.len = sizeof ha;
-            sv_send_mux(0, MUX_CTRL, &ans, sizeof ans, &ha, sizeof ha, NULL, 0);
+            reply_ctrl(mgmt_fd, &ans, &ha, sizeof ha, NULL, 0);
             return;
         }
         break;
@@ -982,6 +1114,7 @@ static void handle_ctrl(const uint8_t *buf, size_t len) {
     }
     case CTRL_SCREENSHOT_REQ: {
         if (ch.len < sizeof(struct xm2v_ctrl_screenshot_req)) { ans.status = -EINVAL; break; }
+        if (!g_dev) { ans.status = -ENODATA; break; }
         struct xm2v_ctrl_screenshot_req req; memcpy(&req, body, sizeof req);
         struct sv_tex_ref *pt = sreg_get_presented(NULL, NULL);
         if (!pt) { ans.status = -ENODATA; break; }
@@ -993,7 +1126,7 @@ static void handle_ctrl(const uint8_t *buf, size_t len) {
         atomic_fetch_add(&g_screenshots_served, 1);
         struct xm2v_ctrl_screenshot_ans sa = { .width = w, .height = h, .format = req.format ? req.format : XM2V_IMG_JPEG, .pad = 0, .img_bytes = img_len };
         ans.len = sizeof sa + img_len;
-        sv_send_mux(0, MUX_CTRL, &ans, sizeof ans, &sa, sizeof sa, img, img_len);
+        reply_ctrl(mgmt_fd, &ans, &sa, sizeof sa, img, img_len);
         free(img);
         return;
     }
@@ -1003,6 +1136,24 @@ static void handle_ctrl(const uint8_t *buf, size_t len) {
         atomic_store(&g_mode_flags, req.flags);
         ans.flags = (uint32_t)req.flags;
         break;
+    }
+    case CTRL_SET_QUOTA: {
+        if (ch.len < sizeof(struct xm2v_ctrl_set_quota)) { ans.status = -EINVAL; break; }
+        struct xm2v_ctrl_set_quota req; memcpy(&req, body, sizeof req);
+        vram_quota_set_limit(req.vram_quota_bytes);
+        break;
+    }
+    case CTRL_INJECT_HANG: {
+        if (!g_enable_test_hooks) { ans.status = -EPERM; break; }
+        uint32_t cnt = 1;
+        if (ch.len >= sizeof(struct xm2v_ctrl_inject_hang)) {
+            struct xm2v_ctrl_inject_hang req; memcpy(&req, body, sizeof req);
+            if (req.count > 0 && req.count <= 16) cnt = req.count;
+        }
+        reply_ctrl(mgmt_fd, &ans, NULL, 0, NULL, 0);
+        if (mgmt_fd < 0) usleep(15000);
+        for (uint32_t i = 0; i < cnt; i++) record_gpu_hang_event("injected test hang");
+        return;
     }
     case CTRL_STATS_REQ: {
         struct xm2v_ctrl_stats st; memset(&st, 0, sizeof st);
@@ -1023,14 +1174,74 @@ static void handle_ctrl(const uint8_t *buf, size_t len) {
             st.shader_evictions = sc.evictions;
             st.shader_driver_loads = sc.driver_loads;
         }
+        vram_quota_get_stats(&st.vram_used_bytes, &st.vram_quota_bytes, &st.vram_peak_bytes, &st.vram_quota_rejects);
+        st.hang_trips = atomic_load(&g_hang_trips);
+        st.circuit_tripped = atomic_load(&g_circuit_tripped) ? 1u : 0u;
         ans.len = sizeof st;
-        sv_send_mux(0, MUX_CTRL, &ans, sizeof ans, &st, sizeof st, NULL, 0);
+        reply_ctrl(mgmt_fd, &ans, &st, sizeof st, NULL, 0);
         return;
     }
     default:
         ans.status = -ENOSYS;
     }
-    sv_send_mux(0, MUX_CTRL, &ans, sizeof ans, NULL, 0, NULL, 0);
+    reply_ctrl(mgmt_fd, &ans, NULL, 0, NULL, 0);
+}
+
+static void handle_ctrl(const uint8_t *buf, size_t len) {
+    handle_ctrl_ex(-1, buf, len);
+}
+
+static void *mgmt_sock_thread(void *unused) {
+    (void)unused;
+    for (;;) {
+        int cfd = accept(g_mgmt_ls, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            return NULL;
+        }
+        struct xm2v_ctrl_hdr ch;
+        if (!rd_all(cfd, &ch, sizeof ch) || ch.len > (16u << 20)) { close(cfd); continue; }
+        uint8_t *buf = malloc(sizeof ch + (size_t)ch.len);
+        if (!buf) { close(cfd); continue; }
+        memcpy(buf, &ch, sizeof ch);
+        if (ch.len && !rd_all(cfd, buf + sizeof ch, (size_t)ch.len)) { free(buf); close(cfd); continue; }
+        handle_ctrl_ex(cfd, buf, sizeof ch + (size_t)ch.len);
+        free(buf);
+        close(cfd);
+    }
+}
+
+static bool start_mgmt_sock(void) {
+    if (!g_mgmt_sock_path || !g_mgmt_sock_path[0]) return true;
+    unlink(g_mgmt_sock_path);
+    int ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (ls < 0) return false;
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof un);
+    un.sun_family = AF_UNIX;
+    snprintf(un.sun_path, sizeof un.sun_path, "%.*s", (int)(sizeof un.sun_path - 1), g_mgmt_sock_path);
+    if (bind(ls, (struct sockaddr *)&un, sizeof un) < 0 || listen(ls, 32) < 0) {
+        perror("mgmt_sock bind");
+        close(ls);
+        return false;
+    }
+    g_mgmt_ls = ls;
+    if (pthread_create(&g_mgmt_th, NULL, mgmt_sock_thread, NULL) == 0) {
+        g_mgmt_started = true;
+        pthread_detach(g_mgmt_th);
+        return true;
+    }
+    close(ls); g_mgmt_ls = -1;
+    return false;
+}
+
+static void stop_mgmt_sock(void) {
+    if (g_mgmt_ls >= 0) {
+        shutdown(g_mgmt_ls, SHUT_RDWR);
+        close(g_mgmt_ls);
+        g_mgmt_ls = -1;
+    }
+    if (g_mgmt_sock_path && g_mgmt_sock_path[0]) unlink(g_mgmt_sock_path);
 }
 
 /* ---- Per-client FIFO ordered worker pool ---- */
@@ -1317,16 +1528,24 @@ int main(int argc, char **argv) {
     if (colon) { snprintf(addr, sizeof addr, "%.*s", (int)(colon - argv[1]), argv[1]); port = colon + 1; }
     loader = argv[2]; icd = argv[3];
     bool single = false, allow_any_cn = false;
+    uint64_t vram_quota_mb = 0;
     const char *tls_ca = NULL, *tls_cert = NULL, *tls_key = NULL;
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--single") == 0) single = true;
         else if (strcmp(argv[i], "--allow-any-cn") == 0) allow_any_cn = true;
+        else if (strcmp(argv[i], "--enable-test-hooks") == 0) g_enable_test_hooks = true;
+        else if (strcmp(argv[i], "--vram-quota-mb") == 0 && i + 1 < argc) vram_quota_mb = strtoull(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--hang-timeout-ms") == 0 && i + 1 < argc) g_hang_timeout_ms = strtoull(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--hang-threshold") == 0 && i + 1 < argc) g_hang_threshold = (uint32_t)strtoul(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--mgmt-sock") == 0 && i + 1 < argc) g_mgmt_sock_path = argv[++i];
+        else if (strcmp(argv[i], "--sandbox-id") == 0 && i + 1 < argc) g_sandbox_id = strtoull(argv[++i], NULL, 0);
         else if (strcmp(argv[i], "--transport") == 0 && i + 1 < argc) g_use_quic = (strcmp(argv[++i], "quic") == 0);
         else if (strcmp(argv[i], "--ca") == 0 && i + 1 < argc) tls_ca = argv[++i];
         else if (strcmp(argv[i], "--cert") == 0 && i + 1 < argc) tls_cert = argv[++i];
         else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) tls_key = argv[++i];
         else cache = argv[i];
     }
+    vram_quota_init(vram_quota_mb << 20);
     stats_on = getenv("XM2V_STATS") != NULL;
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
@@ -1344,6 +1563,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "xm2v-server: QUIC listen %s failed: %s\n", bind_addr, errbuf);
             return 1;
         }
+        if (!start_mgmt_sock()) { g_qapi.listener_close(qln); return 1; }
         fprintf(stderr, "xm2v-server (v8 QUIC/mTLS single-sandbox worker): %s, %s\n", bind_addr, icd);
         for (;;) {
             struct xr_hello req;
@@ -1351,6 +1571,7 @@ int main(int argc, char **argv) {
             char peer_cn[128] = { 0 };
             xm2v_qconn_t qc = g_qapi.accept(qln, &req, sizeof req, peer_cn, sizeof peer_cn, errbuf, sizeof errbuf);
             if (!qc) {
+                if (atomic_load(&g_circuit_tripped)) break;
                 fprintf(stderr, "xm2v-server: QUIC accept warning (retrying): %s\n", errbuf);
                 if (strstr(errbuf, "closed") || strstr(errbuf, "invalid listener")) break;
                 continue;
@@ -1370,10 +1591,16 @@ int main(int argc, char **argv) {
             serve_sandbox(&req);
             g_qapi.close(g_qconn);
             g_qconn = 0;
+            if (atomic_load(&g_circuit_tripped)) {
+                stop_mgmt_sock();
+                g_qapi.listener_close(qln);
+                return XM2V_EXIT_GPU_HANG;
+            }
             if (single) break;
         }
+        stop_mgmt_sock();
         g_qapi.listener_close(qln);
-        return 0;
+        return atomic_load(&g_circuit_tripped) ? XM2V_EXIT_GPU_HANG : 0;
     }
 
     int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
@@ -1381,19 +1608,29 @@ int main(int argc, char **argv) {
     struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons((uint16_t)atoi(port)) };
     if (inet_pton(AF_INET, addr, &sa.sin_addr) != 1) { fprintf(stderr, "%s is not an IPv4 address\n", addr); return 2; }
     if (bind(ls, (void *)&sa, sizeof sa) || listen(ls, 64)) { perror("bind"); return 1; }
+    g_tcp_ls = ls;
+    if (single && !start_mgmt_sock()) { close(ls); g_tcp_ls = -1; return 1; }
     fprintf(stderr, "xm2v-server (v8 single-sandbox worker): %s:%s, %s\n", addr, port, icd);
 
     for (;;) {
         int cfd = accept(ls, NULL, NULL);
-        if (cfd < 0) { if (errno == EINTR) continue; perror("accept"); return 1; }
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            if (atomic_load(&g_circuit_tripped)) { stop_mgmt_sock(); close(ls); g_tcp_ls = -1; return XM2V_EXIT_GPU_HANG; }
+            perror("accept");
+            return 1;
+        }
         if (single) {
-            close(ls);
             net_fd = cfd;
+            net_closed = false;
             setsockopt(net_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
             int sz = 4 << 20; setsockopt(net_fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(net_fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
             serve_sandbox(NULL);
             close(net_fd);
-            return 0;
+            net_fd = -1;
+            if (atomic_load(&g_circuit_tripped)) { stop_mgmt_sock(); close(ls); return XM2V_EXIT_GPU_HANG; }
+            if (!g_mgmt_sock_path) { close(ls); return 0; }
+            continue;
         }
         pid_t p = fork();
         if (p) { close(cfd); continue; }
@@ -1403,6 +1640,6 @@ int main(int argc, char **argv) {
         int sz = 4 << 20; setsockopt(net_fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(net_fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
         serve_sandbox(NULL);
         close(net_fd);
-        return 0;
+        return atomic_load(&g_circuit_tripped) ? XM2V_EXIT_GPU_HANG : 0;
     }
 }

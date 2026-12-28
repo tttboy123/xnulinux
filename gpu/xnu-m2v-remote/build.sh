@@ -16,7 +16,7 @@ elif [ -f /usr/local/include/nvEncodeAPI.h ]; then
   NVENC_FLAGS="-DHAVE_NVENCODEAPI_H -I/usr/local/include"
 fi
 W="-O2 -g -Wall -Wextra -Wno-discarded-qualifiers -Wno-unused-function -Wno-unused-parameter -I. -I$B/include -I../xnu-drm $NVENC_FLAGS"
-SRV_SRCS="server.c surface_reg.c nvenc_sink.c screenshot.c"
+SRV_SRCS="server.c surface_reg.c quota.c nvenc_sink.c screenshot.c"
 SRV_LIBS="-L$B/target/release -lxnu_m2v -lpthread -ldl -ljpeg -lpng -lz -Wl,-rpath,$(cd $B/target/release && pwd)"
 case "$1" in
 quic)
@@ -36,12 +36,15 @@ relay)
   gcc $W relay.c -lpthread -ldl -o xm2v-relay ;;
 guestd)
   gcc $W xm2v_guestd.c -o xm2v-guestd ;;
+poold)
+  (cd pool && go build -o ../xm2v-poold .) ;;
 tests)
   gcc $W t4_mux.c -lpthread -ldl -o t4-mux
   gcc $W t5_surface.c -lpthread -ldl -o t5-surface
   gcc $W t6_present_cache.c -lpthread -ldl -ljpeg -lpng -lz -lm -o t6-present-cache
   if [ -f t8_nvenc_e2e.c ]; then gcc $W t8_nvenc_e2e.c -lpthread -ldl -o t8-nvenc-e2e; fi
   if [ -f t9_quic_hol.c ]; then gcc $W t9_quic_hol.c -lpthread -ldl -o t9-quic-hol; fi
-  if [ -f t10_chan_e2e.c ]; then gcc $W t10_chan_e2e.c -L. -lxnu_m2v_remote -lm -Wl,-rpath,'$ORIGIN' -o t10-chan-e2e; fi ;;
-*) echo "usage: $0 quic|server|server-asan|client|relay|guestd|tests" >&2; exit 2 ;;
+  if [ -f t10_chan_e2e.c ]; then gcc $W t10_chan_e2e.c -L. -lxnu_m2v_remote -lm -Wl,-rpath,'$ORIGIN' -o t10-chan-e2e; fi
+  if [ -f t11_quota_hang.c ]; then gcc $W t11_quota_hang.c -lpthread -ldl -o t11-quota-hang; fi ;;
+*) echo "usage: $0 quic|poold|server|server-asan|client|relay|guestd|tests" >&2; exit 2 ;;
 esac

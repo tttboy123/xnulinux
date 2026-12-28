@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "surface_reg.h"
+#include "quota.h"
 #include "xnu_m2v_server.h"
 
 static pthread_mutex_t tref_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -41,6 +42,7 @@ void sv_tex_ref_release(struct sv_tex_ref *r) {
     if (--r->refs <= 0) drop = true;
     pthread_mutex_unlock(&tref_mu);
     if (drop) {
+        if (r->vram_bytes) vram_quota_free(r->vram_bytes);
         if (r->tex) xm2v_texture_release(r->tex);
         free(r);
     }
