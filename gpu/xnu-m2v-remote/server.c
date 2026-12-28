@@ -29,6 +29,7 @@
 #include "surface_reg.h"
 #include "nvenc_sink.h"
 #include "screenshot.h"
+#include "quic_dl.h"
 
 #define MAX_CLIENTS 1024
 enum { SV_MAX_ID = 1 << 24 };
@@ -93,6 +94,9 @@ struct sv_parse {
 
 static int net_fd = -1;
 static bool net_closed = false;
+static bool g_use_quic = false;
+static struct xm2v_quic_api g_qapi;
+static xm2v_qconn_t g_qconn = 0;
 static const char *loader, *icd, *cache = "/tmp/m2v-cache";
 static Xm2vDevice *g_dev = NULL;
 static uint64_t g_sandbox_id = 0;
@@ -163,6 +167,12 @@ static bool send_raw_locked(const void *buf, size_t left) {
 #define SV_MUX_DATA_CHUNK (4u << 20) /* keep every MUX_DATA frame <= 4 MiB (safe for 8K readbacks) */
 
 static bool sv_send_mux(uint32_t client_id, uint32_t mtype, const void *a, size_t an, const void *b, size_t bn, const void *c, size_t cn) {
+    if (g_use_quic) {
+        if (!g_qconn) return false;
+        /* Per-stream mutex inside libxm2v_quic: Stream 0 Control never waits behind bulk client streams! */
+        return g_qapi.send_frame(g_qconn, client_id, mtype, a, an, b, bn, c, cn) == 0;
+    }
+
     size_t total = an + bn + cn;
     pthread_mutex_lock(&tx_mu);
     if (net_closed || net_fd < 0) { pthread_mutex_unlock(&tx_mu); return false; }
@@ -1160,9 +1170,13 @@ static void client_close_async(uint32_t cid) {
     enqueue_client_msg(cl, m);
 }
 
-static void serve_sandbox(void) {
+static void serve_sandbox(const struct xr_hello *pre_hello) {
     struct xr_hello req;
-    if (!rd_all(net_fd, &req, sizeof req)) return;
+    if (pre_hello) {
+        req = *pre_hello;
+    } else {
+        if (!rd_all(net_fd, &req, sizeof req)) return;
+    }
     if (req.magic != XM2V_MUX_MAGIC || req.version != XR_VERSION) {
         fprintf(stderr, "[%d] bad hello magic=0x%x version=%u (want M2V8 v%u)\n", getpid(), req.magic, req.version, XR_VERSION);
         return;
@@ -1186,16 +1200,20 @@ static void serve_sandbox(void) {
         .max_clients = MAX_CLIENTS,
         .flags = req.flags,
     };
-    pthread_mutex_lock(&tx_mu);
-    const uint8_t *ap = (const uint8_t *)&ack; size_t al = sizeof ack;
-    while (al) {
-        ssize_t w = send(net_fd, ap, al, MSG_NOSIGNAL);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) { net_closed = true; break; }
-        ap += w; al -= (size_t)w;
+    if (g_use_quic) {
+        if (g_qapi.server_start(g_qconn, &ack, sizeof ack) != 0) goto cleanup;
+    } else {
+        pthread_mutex_lock(&tx_mu);
+        const uint8_t *ap = (const uint8_t *)&ack; size_t al = sizeof ack;
+        while (al) {
+            ssize_t w = send(net_fd, ap, al, MSG_NOSIGNAL);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { net_closed = true; break; }
+            ap += w; al -= (size_t)w;
+        }
+        pthread_mutex_unlock(&tx_mu);
+        if (net_closed) goto cleanup;
     }
-    pthread_mutex_unlock(&tx_mu);
-    if (net_closed) goto cleanup;
 
     int nthreads = 4;
     const char *env_t = getenv("XM2V_WORKER_THREADS");
@@ -1207,33 +1225,49 @@ static void serve_sandbox(void) {
     size_t fcap = 1 << 20;
     uint8_t *fbuf = malloc(fcap);
     for (;;) {
-        struct xm2v_mux_hdr mh;
-        if (!rd_all(net_fd, &mh, sizeof mh)) break;
-        if (mh.len > XR_MAX_MSG) {
-            fprintf(stderr, "[%d] oversize mux frame %llu\n", getpid(), (unsigned long long)mh.len);
-            break;
+        uint32_t cid = 0, mtype = 0;
+        size_t flen = 0;
+        if (g_use_quic) {
+            int rc = g_qapi.recv_frame(g_qconn, &cid, &mtype, fbuf, fcap, &flen);
+            if (rc == -EMSGSIZE && flen <= XR_MAX_MSG) {
+                uint8_t *nb = realloc(fbuf, flen);
+                if (!nb) break;
+                fbuf = nb; fcap = flen;
+                rc = g_qapi.recv_frame(g_qconn, &cid, &mtype, fbuf, fcap, &flen);
+            }
+            if (rc != 0) break;
+            atomic_fetch_add(&st_bytes, (unsigned long)(sizeof(struct xm2v_mux_hdr) + flen));
+        } else {
+            struct xm2v_mux_hdr mh;
+            if (!rd_all(net_fd, &mh, sizeof mh)) break;
+            if (mh.len > XR_MAX_MSG) {
+                fprintf(stderr, "[%d] oversize mux frame %llu\n", getpid(), (unsigned long long)mh.len);
+                break;
+            }
+            if (mh.len > fcap) {
+                size_t nc = (size_t)mh.len;
+                uint8_t *nb = realloc(fbuf, nc);
+                if (!nb) break;
+                fbuf = nb; fcap = nc;
+            }
+            if (mh.len && !rd_all(net_fd, fbuf, (size_t)mh.len)) break;
+            cid = mh.client_id;
+            mtype = XM2V_MUX_TYPE(mh.type_flags);
+            flen = (size_t)mh.len;
         }
-        if (mh.len > fcap) {
-            size_t nc = (size_t)mh.len;
-            uint8_t *nb = realloc(fbuf, nc);
-            if (!nb) break;
-            fbuf = nb; fcap = nc;
-        }
-        if (mh.len && !rd_all(net_fd, fbuf, (size_t)mh.len)) break;
 
-        uint32_t mtype = XM2V_MUX_TYPE(mh.type_flags);
-        if (mtype == MUX_CTRL && mh.client_id == 0) {
-            handle_ctrl(fbuf, (size_t)mh.len);
+        if (mtype == MUX_CTRL && cid == 0) {
+            handle_ctrl(fbuf, flen);
         } else if (mtype == MUX_OPEN) {
-            client_open(mh.client_id);
+            client_open(cid);
         } else if (mtype == MUX_CLOSE) {
-            client_close_async(mh.client_id);
-        } else if (mtype == MUX_DATA && mh.client_id > 0 && mh.client_id < MAX_CLIENTS) {
-            struct sv_client *cl = clients[mh.client_id];
-            if (!cl) cl = client_open(mh.client_id);
-            if (cl && mh.len) {
-                if (!feed_client_bytes(cl, fbuf, (size_t)mh.len)) {
-                    client_close_async(mh.client_id);
+            client_close_async(cid);
+        } else if (mtype == MUX_DATA && cid > 0 && cid < MAX_CLIENTS) {
+            struct sv_client *cl = clients[cid];
+            if (!cl) cl = client_open(cid);
+            if (cl && flen) {
+                if (!feed_client_bytes(cl, fbuf, flen)) {
+                    client_close_async(cid);
                 }
             }
         }
@@ -1267,22 +1301,80 @@ cleanup:
     }
 }
 
+static bool tenant_cn_matches(const char *peer_cn, uint64_t sandbox_id) {
+    if (!peer_cn || !peer_cn[0]) return false;
+    char want[64];
+    snprintf(want, sizeof want, "sandbox-%llu", (unsigned long long)sandbox_id);
+    return strcmp(peer_cn, want) == 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s [ADDRESS:]PORT LOADER ICD_JSON [CACHE_DIR] [--single]\n", argv[0]);
+        fprintf(stderr, "usage: %s [ADDRESS:]PORT LOADER ICD_JSON [CACHE_DIR] [--single] [--transport tcp|quic --ca CA --cert CERT --key KEY] [--allow-any-cn]\n", argv[0]);
         return 2;
     }
     char addr[64] = "127.0.0.1"; const char *port = argv[1], *colon = strrchr(argv[1], ':');
     if (colon) { snprintf(addr, sizeof addr, "%.*s", (int)(colon - argv[1]), argv[1]); port = colon + 1; }
     loader = argv[2]; icd = argv[3];
-    bool single = false;
+    bool single = false, allow_any_cn = false;
+    const char *tls_ca = NULL, *tls_cert = NULL, *tls_key = NULL;
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--single") == 0) single = true;
+        else if (strcmp(argv[i], "--allow-any-cn") == 0) allow_any_cn = true;
+        else if (strcmp(argv[i], "--transport") == 0 && i + 1 < argc) g_use_quic = (strcmp(argv[++i], "quic") == 0);
+        else if (strcmp(argv[i], "--ca") == 0 && i + 1 < argc) tls_ca = argv[++i];
+        else if (strcmp(argv[i], "--cert") == 0 && i + 1 < argc) tls_cert = argv[++i];
+        else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) tls_key = argv[++i];
         else cache = argv[i];
     }
     stats_on = getenv("XM2V_STATS") != NULL;
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
+
+    if (g_use_quic) {
+        if (!tls_ca || !tls_cert || !tls_key) {
+            fprintf(stderr, "xm2v-server: --transport quic requires --ca, --cert, and --key\n");
+            return 2;
+        }
+        if (!xm2v_quic_load(&g_qapi, getenv("XM2V_QUIC_LIB"))) return 1;
+        char bind_addr[96], errbuf[256] = { 0 };
+        snprintf(bind_addr, sizeof bind_addr, "%s:%s", addr, port);
+        xm2v_qlistener_t qln = g_qapi.listen(bind_addr, tls_ca, tls_cert, tls_key, errbuf, sizeof errbuf);
+        if (!qln) {
+            fprintf(stderr, "xm2v-server: QUIC listen %s failed: %s\n", bind_addr, errbuf);
+            return 1;
+        }
+        fprintf(stderr, "xm2v-server (v8 QUIC/mTLS single-sandbox worker): %s, %s\n", bind_addr, icd);
+        for (;;) {
+            struct xr_hello req;
+            memset(&req, 0, sizeof req);
+            char peer_cn[128] = { 0 };
+            xm2v_qconn_t qc = g_qapi.accept(qln, &req, sizeof req, peer_cn, sizeof peer_cn, errbuf, sizeof errbuf);
+            if (!qc) {
+                fprintf(stderr, "xm2v-server: QUIC accept warning (retrying): %s\n", errbuf);
+                if (strstr(errbuf, "closed") || strstr(errbuf, "invalid listener")) break;
+                continue;
+            }
+            if (req.magic != XM2V_MUX_MAGIC || req.version != XR_VERSION) {
+                fprintf(stderr, "[%d] QUIC bad hello from CN=%s\n", getpid(), peer_cn);
+                g_qapi.close(qc);
+                continue;
+            }
+            if (!allow_any_cn && !tenant_cn_matches(peer_cn, req.sandbox_id)) {
+                fprintf(stderr, "[%d] QUIC REJECT tenant mismatch: cert CN='%s' != sandbox-%llu\n",
+                        getpid(), peer_cn, (unsigned long long)req.sandbox_id);
+                g_qapi.close(qc);
+                continue;
+            }
+            g_qconn = qc;
+            serve_sandbox(&req);
+            g_qapi.close(g_qconn);
+            g_qconn = 0;
+            if (single) break;
+        }
+        g_qapi.listener_close(qln);
+        return 0;
+    }
 
     int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -1299,7 +1391,7 @@ int main(int argc, char **argv) {
             net_fd = cfd;
             setsockopt(net_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
             int sz = 4 << 20; setsockopt(net_fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(net_fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
-            serve_sandbox();
+            serve_sandbox(NULL);
             close(net_fd);
             return 0;
         }
@@ -1309,7 +1401,7 @@ int main(int argc, char **argv) {
         net_fd = cfd;
         setsockopt(net_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         int sz = 4 << 20; setsockopt(net_fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(net_fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
-        serve_sandbox();
+        serve_sandbox(NULL);
         close(net_fd);
         return 0;
     }

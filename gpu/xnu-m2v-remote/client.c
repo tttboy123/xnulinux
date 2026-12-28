@@ -5,6 +5,7 @@
 // xr_hdr/xr_ans to xm2v-relay which multiplexes all macOS processes onto one sandbox worker connection.
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -16,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <unistd.h>
 #ifdef XR_SWITCH
 #include "gen_rename.h"
@@ -63,7 +65,8 @@ struct xh {
 
 static pthread_mutex_t xr_mu = PTHREAD_MUTEX_INITIALIZER;
 static int xr_fd = -1;
-static bool xr_direct_mux = false; /* true when speaking xm2v_mux_hdr directly over TCP (no relay) */
+static bool xr_direct_mux = false; /* true when speaking xm2v_mux_hdr directly over TCP or /dev/xnuchan */
+static bool xr_is_char_fd = false; /* true when xr_fd is a char device (/dev/xnuchan1) using read/write */
 static uint64_t xr_server_caps = 0;
 static bool xr_dead;
 static uint8_t *xr_out; static size_t xr_outn; enum { XR_OUT = 1 << 20, XR_ROOM = 1 << 16 };
@@ -76,6 +79,7 @@ unsigned long xm2v_remote_answers, xm2v_remote_bytes_out, xm2v_remote_bytes_in, 
 
 struct waiter { uint64_t req; uint8_t *data; uint64_t len; bool done; pthread_cond_t cv; struct waiter *next; uint64_t status_of, status_serial; };
 static pthread_mutex_t rp_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rp_has_work = PTHREAD_COND_INITIALIZER;
 static struct waiter *rp_waiters;
 static int xr_nwait;
 struct notify { uint64_t token; Xm2vSharedEventNotifyFn fn; void *ctx; uint64_t value; struct notify *next; };
@@ -86,16 +90,22 @@ static void xr_die(const char *what) {
     xr_dead = true;
     pthread_mutex_lock(&rp_mu);
     for (struct waiter *w = rp_waiters; w; w = w->next) { w->done = true; pthread_cond_signal(&w->cv); }
+    pthread_cond_broadcast(&rp_has_work);
     pthread_mutex_unlock(&rp_mu);
 }
 
 static bool xr_send_raw(const void *p, size_t n) {
     while (n && !xr_dead) {
+        ssize_t r;
+        if (xr_is_char_fd) {
+            r = write(xr_fd, p, n);
+        } else {
 #ifdef MSG_NOSIGNAL
-        ssize_t r = send(xr_fd, p, n, MSG_NOSIGNAL);
+            r = send(xr_fd, p, n, MSG_NOSIGNAL);
 #else
-        ssize_t r = send(xr_fd, p, n, 0);
+            r = send(xr_fd, p, n, 0);
 #endif
+        }
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) { xr_die("send"); return false; }
         p = (const char *)p + r; n -= (size_t)r; xm2v_remote_bytes_out += (unsigned long)r;
@@ -114,8 +124,16 @@ static void xr_write(const void *p, size_t n) {
     if (xr_conn) return;
 #endif
     if (xr_direct_mux) {
-        struct xm2v_mux_hdr mh = { .client_id = 1, .type_flags = MUX_DATA, .len = n };
-        if (!xr_send_raw(&mh, sizeof mh)) return;
+        const uint8_t *bp = p;
+        size_t rem = n;
+        while (rem > 0 && !xr_dead) {
+            size_t chunk = rem > (4u << 20) ? (4u << 20) : rem;
+            struct xm2v_mux_hdr mh = { .client_id = 1, .type_flags = MUX_DATA, .len = chunk };
+            if (!xr_send_raw(&mh, sizeof mh) || !xr_send_raw(bp, chunk)) return;
+            bp += chunk;
+            rem -= chunk;
+        }
+        return;
     }
     xr_send_raw(p, n);
 }
@@ -179,6 +197,7 @@ static uint64_t xr_req(void) {
     pthread_mutex_lock(&rp_mu);
     w->req = xr_cur_req = xr_next_req++;
     w->next = rp_waiters; rp_waiters = w; xr_nwait++;
+    pthread_cond_signal(&rp_has_work);
     pthread_mutex_unlock(&rp_mu);
     return w->req;
 }
@@ -207,7 +226,7 @@ static void *xr_notify_thread(void *p) { struct notify *n = p; n->fn(n->ctx, n->
 
 static bool xr_recv_raw(void *p, size_t n) {
     while (n) {
-        ssize_t r = recv(xr_fd, p, n, 0);
+        ssize_t r = xr_is_char_fd ? read(xr_fd, p, n) : recv(xr_fd, p, n, 0);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return false;
         p = (char *)p + r; n -= (size_t)r; xm2v_remote_bytes_in += (unsigned long)r;
@@ -225,7 +244,19 @@ static bool xr_read(void *p, size_t n) {
         long r = xr_kcall(xr_kin, 2, XNUDRM_MAX_MSG - 4096, 0, 0);
         if (r < 0) return false;
         xr_kpos = 0; xr_klen = (size_t)r;
-        if (!r) { if (xr_nwait || idle < 20) { usleep(idle++ < 50 ? 30 : 200); } else usleep(4000); }
+        if (!r) {
+            pthread_mutex_lock(&rp_mu);
+            bool have_work = (rp_waiters != NULL || rp_notifies != NULL);
+            if (!have_work && !xr_dead) {
+                idle = 0;
+                pthread_cond_wait(&rp_has_work, &rp_mu);
+                pthread_mutex_unlock(&rp_mu);
+                continue;
+            }
+            pthread_mutex_unlock(&rp_mu);
+            if (xr_dead) return false;
+            usleep(idle++ < 50 ? 30 : 200);
+        }
     }
     if (xr_conn) return true;
 #endif
@@ -419,9 +450,82 @@ static void xr_start_threads(void) {
     xr_out = malloc(XR_OUT);
     pthread_t t; pthread_create(&t, 0, xr_reader, 0); pthread_detach(t); pthread_create(&t, 0, xr_flusher, 0); pthread_detach(t);
 }
+static int xr_try_unix_sock(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un un;
+    memset(&un, 0, sizeof un);
+    un.sun_family = AF_UNIX;
+    snprintf(un.sun_path, sizeof un.sun_path, "%.*s", (int)(sizeof un.sun_path - 1), path);
+    if (connect(fd, (struct sockaddr *)&un, sizeof un) != 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+#ifdef SO_NOSIGPIPE
+    int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+    int sz = 1 << 20;
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+    return fd;
+}
+
 static bool xr_connect(void) {
     char addr[256] = "";
     const char *e = getenv("XM2V_REMOTE");
+    const char *gsock = getenv("XM2V_GUEST_SOCK");
+    const char *gchan = getenv("XM2V_CHAN");
+    const char *force_hc = getenv("XM2V_FORCE_HOSTCALL");
+    bool allow_guestd = !(force_hc && force_hc[0] && strcmp(force_hc, "0") != 0);
+
+    /* Priority 1 (Phase 2 zero-polling guest daemon): Unix socket to xm2v-guestd.
+     * Explicit XM2V_GUEST_SOCK is strict; otherwise auto-probe standard daemon paths
+     * so launchd-spawned macOS system apps (WindowServer, Finder, Dock, Safari) use
+     * /dev/xnuchan1 automatically without env var injection, falling back to XnuDrm if absent. */
+    if (!e && allow_guestd && gsock && gsock[0]) {
+        int fd = xr_try_unix_sock(gsock);
+        if (fd >= 0) {
+            xr_fd = fd;
+            xr_direct_mux = false; /* xm2v-guestd frames MUX_OPEN/MUX_DATA/MUX_CLOSE */
+            xr_is_char_fd = false;
+            xr_start_threads();
+            return true;
+        }
+        snprintf(xr_err, sizeof xr_err, "XM2V_GUEST_SOCK %s: %s", gsock, strerror(errno));
+        return false;
+    }
+    if (!e && allow_guestd && !(gchan && gchan[0])) {
+        static const char *const default_socks[] = { "/var/run/xm2v-guest.sock", "/tmp/xm2v-guest.sock" };
+        for (size_t i = 0; i < sizeof(default_socks) / sizeof(default_socks[0]); i++) {
+            int fd = xr_try_unix_sock(default_socks[i]);
+            if (fd >= 0) {
+                xr_fd = fd;
+                xr_direct_mux = false;
+                xr_is_char_fd = false;
+                xr_start_threads();
+                return true;
+            }
+        }
+    }
+
+    /* Priority 2 (Phase 2 single-process direct byte channel): /dev/xnuchan1 */
+    if (!e && gchan && gchan[0]) {
+        int fd = open(gchan, O_RDWR);
+        if (fd < 0) { snprintf(xr_err, sizeof xr_err, "XM2V_CHAN %s: %s", gchan, strerror(errno)); return false; }
+#ifdef F_SETNOSIGPIPE
+        fcntl(fd, F_SETNOSIGPIPE, 1);
+#endif
+        xr_fd = fd;
+        xr_direct_mux = true;
+        xr_is_char_fd = true;
+        struct xm2v_mux_hdr om = { .client_id = 1, .type_flags = MUX_OPEN, .len = 0 };
+        if (!xr_send_raw(&om, sizeof om)) { close(fd); xr_fd = -1; return false; }
+        xr_start_threads();
+        return true;
+    }
+
 #ifdef __APPLE__
     if (!e) {
         io_service_t sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuCpuMetalAccelerator"));
@@ -968,7 +1072,7 @@ bool xm2v_shared_event_notify(const Xm2vSharedEvent *ev, uint64_t value, Xm2vSha
     if (!ev || !fn) return false;
     struct notify *n = calloc(1, sizeof *n);
     n->fn = fn; n->ctx = ctx;
-    pthread_mutex_lock(&rp_mu); n->token = rp_next_token++; n->next = rp_notifies; rp_notifies = n; uint64_t token = n->token; pthread_mutex_unlock(&rp_mu);
+    pthread_mutex_lock(&rp_mu); n->token = rp_next_token++; n->next = rp_notifies; rp_notifies = n; uint64_t token = n->token; pthread_cond_signal(&rp_has_work); pthread_mutex_unlock(&rp_mu);
     xr_lock();
     uint8_t *m = xr_begin(OP_xm2v_shared_event_notify, 0); m = xr_u64(m, XID(ev)); m = xr_u64(m, value); m = xr_u64(m, token); xr_end(m);
     xr_flush();

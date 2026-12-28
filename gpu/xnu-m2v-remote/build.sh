@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# On Linux: build.sh server | server-asan | client | relay | tests
+# On Linux: build.sh quic | server | server-asan | client | relay | guestd | tests
 set -e
 cd "$(dirname "$0")"
 python3 gen.py >/dev/null
@@ -19,6 +19,9 @@ W="-O2 -g -Wall -Wextra -Wno-discarded-qualifiers -Wno-unused-function -Wno-unus
 SRV_SRCS="server.c surface_reg.c nvenc_sink.c screenshot.c"
 SRV_LIBS="-L$B/target/release -lxnu_m2v -lpthread -ldl -ljpeg -lpng -lz -Wl,-rpath,$(cd $B/target/release && pwd)"
 case "$1" in
+quic)
+  (cd quic && go build -buildmode=c-shared -o ../libxm2v_quic.so .)
+  rm -f libxm2v_quic.h ;;
 server)
   gcc $W $SRV_SRCS $SRV_LIBS -o xm2v-server
   gcc $W t2.c -L$B/target/release -lxnu_m2v -Wl,-rpath,"$(cd $B/target/release && pwd)" -o t2-local
@@ -30,11 +33,15 @@ client)
   gcc $W t2.c -L. -lxnu_m2v_remote -Wl,-rpath,'$ORIGIN' -o t2-remote
   gcc $W t3.c -L. -lxnu_m2v_remote -Wl,-rpath,'$ORIGIN' -o t3-remote ;;
 relay)
-  gcc $W relay.c -lpthread -o xm2v-relay ;;
+  gcc $W relay.c -lpthread -ldl -o xm2v-relay ;;
+guestd)
+  gcc $W xm2v_guestd.c -o xm2v-guestd ;;
 tests)
-  gcc $W t4_mux.c -lpthread -o t4-mux
-  gcc $W t5_surface.c -lpthread -o t5-surface
-  gcc $W t6_present_cache.c -lpthread -ljpeg -lpng -lz -lm -o t6-present-cache
-  if [ -f t8_nvenc_e2e.c ]; then gcc $W t8_nvenc_e2e.c -lpthread -o t8-nvenc-e2e; fi ;;
-*) echo "usage: $0 server|server-asan|client|relay|tests" >&2; exit 2 ;;
+  gcc $W t4_mux.c -lpthread -ldl -o t4-mux
+  gcc $W t5_surface.c -lpthread -ldl -o t5-surface
+  gcc $W t6_present_cache.c -lpthread -ldl -ljpeg -lpng -lz -lm -o t6-present-cache
+  if [ -f t8_nvenc_e2e.c ]; then gcc $W t8_nvenc_e2e.c -lpthread -ldl -o t8-nvenc-e2e; fi
+  if [ -f t9_quic_hol.c ]; then gcc $W t9_quic_hol.c -lpthread -ldl -o t9-quic-hol; fi
+  if [ -f t10_chan_e2e.c ]; then gcc $W t10_chan_e2e.c -L. -lxnu_m2v_remote -lm -Wl,-rpath,'$ORIGIN' -o t10-chan-e2e; fi ;;
+*) echo "usage: $0 quic|server|server-asan|client|relay|guestd|tests" >&2; exit 2 ;;
 esac
