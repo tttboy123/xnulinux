@@ -37,6 +37,65 @@
 #include "xnu_m2v.h"
 #include "XnuCpuMetalShim.h"
 
+/* Optional Phase 1 remote GPU pool extension hooks (resolved dynamically from libxnu_m2v) */
+struct XcmRemoteExt {
+    uint64_t (*caps)(void);
+    bool (*surface_publish)(Xm2vTexture *, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint64_t);
+    Xm2vTexture *(*surface_import)(Xm2vDevice *, uint32_t, uint32_t, uint64_t, const Xm2vTextureDesc *);
+    bool (*surface_unpublish)(uint32_t, uint32_t, uint64_t);
+    bool (*present_texture)(Xm2vTexture *, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    uint64_t (*shared_event_export)(const Xm2vSharedEvent *);
+    Xm2vSharedEvent *(*shared_event_import)(Xm2vDevice *, uint64_t);
+    bool (*shared_event_unexport)(uint64_t);
+};
+static const uint64_t kXcmCapRemoteIOSurface    = (1ull << 1);
+static const uint64_t kXcmCapRemotePresent      = (1ull << 2);
+static const uint64_t kXcmCapSharedEventXProc   = (1ull << 3);
+
+static const XcmRemoteExt &xcmRemoteExt() {
+    static XcmRemoteExt ext = {};
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ext.caps = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "xm2v_remote_caps");
+        ext.surface_publish = (bool (*)(Xm2vTexture *, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))dlsym(RTLD_DEFAULT, "xm2v_remote_surface_publish");
+        ext.surface_import = (Xm2vTexture *(*)(Xm2vDevice *, uint32_t, uint32_t, uint64_t, const Xm2vTextureDesc *))dlsym(RTLD_DEFAULT, "xm2v_remote_surface_import");
+        ext.surface_unpublish = (bool (*)(uint32_t, uint32_t, uint64_t))dlsym(RTLD_DEFAULT, "xm2v_remote_surface_unpublish");
+        ext.present_texture = (bool (*)(Xm2vTexture *, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))dlsym(RTLD_DEFAULT, "xm2v_remote_present_texture");
+        ext.shared_event_export = (uint64_t (*)(const Xm2vSharedEvent *))dlsym(RTLD_DEFAULT, "xm2v_remote_shared_event_export");
+        ext.shared_event_import = (Xm2vSharedEvent *(*)(Xm2vDevice *, uint64_t))dlsym(RTLD_DEFAULT, "xm2v_remote_shared_event_import");
+        ext.shared_event_unexport = (bool (*)(uint64_t))dlsym(RTLD_DEFAULT, "xm2v_remote_shared_event_unexport");
+    });
+    return ext;
+}
+static uint64_t xcmRemoteCaps() {
+    const auto &e = xcmRemoteExt();
+    return e.caps ? e.caps() : 0;
+}
+static bool xcmForceReadback() {
+    static std::atomic<uint64_t> lastCheck{0};
+    static std::atomic<bool> cached{false};
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now - lastCheck.load(std::memory_order_relaxed) > 250000000ull) {
+        lastCheck.store(now, std::memory_order_relaxed);
+        cached.store(access("/var/tmp/xm2v-read-whole", F_OK) == 0, std::memory_order_relaxed);
+    }
+    return cached.load(std::memory_order_relaxed);
+}
+static bool xcmZeroReadbackIOSurfaceEnabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *env = getenv("XM2V_ZERO_READBACK_IOSURFACE");
+        enabled = (!env || env[0] != '0') ? 1 : 0;
+    }
+    return enabled != 0 && !xcmForceReadback() && (xcmRemoteCaps() & kXcmCapRemoteIOSurface) != 0;
+}
+struct XcmRemoteSurfaceMeta { uint32_t seed; uint32_t flags; uint64_t gpu_gen; };
+static CFStringRef xcmRemoteMetaKeyForPlane(NSUInteger plane) {
+    return CFStringCreateWithFormat(kCFAllocatorDefault, nullptr, CFSTR("Xm2vRemoteMeta.%lu"), (unsigned long)plane);
+}
+static std::atomic<uint64_t> gRemoteSurfaceGen{1};
+static std::atomic<uint64_t> gRemotePresentSeq{0};
+
 @interface IOGPUMetalDevice : NSObject
 @end
 
@@ -370,6 +429,9 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     BOOL _iosurfaceIsYCbCrBacking;
     BOOL _displayFenced;
     uint64_t _displayFenceChecked;
+    BOOL _remoteSurfaceShared;
+    BOOL _remoteSurfacePublisher;
+    uint64_t _remoteSurfaceGen;
     XcmBuffer *_buffer;
     NSUInteger _bufferOffset;
     NSUInteger _bufferBytesPerRow;
@@ -408,6 +470,9 @@ static uint32_t xcmSwizzleWord(MTLTextureSwizzleChannels c) {
     return self;
 }
 - (void)dealloc {
+    if (_remoteSurfacePublisher && _iosurface && xcmRemoteExt().surface_unpublish) {
+        xcmRemoteExt().surface_unpublish(IOSurfaceGetID(_iosurface), (uint32_t)_iosurfacePlane, _remoteSurfaceGen);
+    }
     if (_handle) { xm2v_texture_release(_handle); _handle = nullptr; }
     if (_iosurface) { CFRelease(_iosurface); _iosurface = nullptr; }
 }
@@ -614,6 +679,29 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
 - (void)syncToIOSurface {
     @synchronized(self) {
         if (!_iosurface || !_handle || _iosurfaceInPlace) return;
+        if (xcmZeroReadbackIOSurfaceEnabled() && xcmRemoteExt().surface_publish) {
+            uint64_t gen = gRemoteSurfaceGen.fetch_add(1, std::memory_order_relaxed);
+            uint32_t sid = IOSurfaceGetID(_iosurface);
+            if (sid && xcmRemoteExt().surface_publish(_handle, sid, (uint32_t)_iosurfacePlane, gen,
+                                                      (uint32_t)_width, (uint32_t)_height, (uint64_t)_pixelFormat)) {
+                XcmRemoteSurfaceMeta meta = { IOSurfaceGetSeed(_iosurface), 0, gen };
+                CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)&meta, sizeof(meta));
+                if (data) {
+                    CFStringRef mkey = xcmRemoteMetaKeyForPlane(_iosurfacePlane);
+                    if (mkey) {
+                        IOSurfaceSetValue(_iosurface, mkey, data);
+                        CFRelease(mkey);
+                    }
+                    CFRelease(data);
+                }
+                _remoteSurfaceShared = YES;
+                _remoteSurfacePublisher = YES;
+                _remoteSurfaceGen = gen;
+                _iosurfaceSeed = meta.seed;
+                _iosurfaceSyncedIn = YES;
+                return;
+            }
+        }
         if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
             void *base = nullptr;
             size_t bpr = 0;
@@ -1414,20 +1502,38 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
 - (id<MTLDevice>)device { return _device; }
 @end
 
-@interface XcmSharedEventHandle : NSObject {
+@interface XcmSharedEventHandle : NSObject <NSSecureCoding> {
 @public
     Xm2vSharedEventHandle *_handle;
+    uint64_t _remoteGlobalID;
     NSString *_label;
 }
-- (instancetype)initWithHandle:(Xm2vSharedEventHandle *)h label:(NSString *)label;
+- (instancetype)initWithHandle:(Xm2vSharedEventHandle *)h remoteGlobalID:(uint64_t)gid label:(NSString *)label;
 @end
 
 @implementation XcmSharedEventHandle
-- (instancetype)initWithHandle:(Xm2vSharedEventHandle *)h label:(NSString *)label {
-    if ((self = [super init])) { _handle = h; _label = [label copy]; }
++ (BOOL)supportsSecureCoding { return YES; }
+- (instancetype)initWithHandle:(Xm2vSharedEventHandle *)h remoteGlobalID:(uint64_t)gid label:(NSString *)label {
+    if ((self = [super init])) { _handle = h; _remoteGlobalID = gid; _label = [label copy]; }
     return self;
 }
-- (void)dealloc { if (_handle) { xm2v_shared_event_handle_release(_handle); _handle = nullptr; } }
+- (void)encodeWithCoder:(NSCoder *)coder {
+    [coder encodeInt64:(int64_t)_remoteGlobalID forKey:@"xm2vRemoteGlobalID"];
+    if (_label) [coder encodeObject:_label forKey:@"xm2vLabel"];
+}
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    if ((self = [super init])) {
+        _remoteGlobalID = (uint64_t)[coder decodeInt64ForKey:@"xm2vRemoteGlobalID"];
+        _label = [[coder decodeObjectOfClass:[NSString class] forKey:@"xm2vLabel"] copy];
+    }
+    return self;
+}
+- (void)dealloc {
+    if (_handle) { xm2v_shared_event_handle_release(_handle); _handle = nullptr; }
+    /* Do not call shared_event_unexport here: XPC copies & short-lived publisher handles share _remoteGlobalID;
+     * sevreg on the worker bounds lifetime via LRU. */
+    _remoteGlobalID = 0;
+}
 - (NSString *)label { return _label; }
 @end
 
@@ -1472,8 +1578,12 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 }
 - (MTLSharedEventHandle *)newSharedEventHandle {
     if (!_handle) return nil;
+    if ((xcmRemoteCaps() & kXcmCapSharedEventXProc) && xcmRemoteExt().shared_event_export) {
+        uint64_t gid = xcmRemoteExt().shared_event_export(_handle);
+        if (gid) return (MTLSharedEventHandle *)[[XcmSharedEventHandle alloc] initWithHandle:nullptr remoteGlobalID:gid label:self.label];
+    }
     Xm2vSharedEventHandle *h = xm2v_shared_event_new_handle(_handle);
-    return h ? (MTLSharedEventHandle *)[[XcmSharedEventHandle alloc] initWithHandle:h label:self.label] : nil;
+    return h ? (MTLSharedEventHandle *)[[XcmSharedEventHandle alloc] initWithHandle:h remoteGlobalID:0 label:self.label] : nil;
 }
 @end
 
@@ -2370,9 +2480,20 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     @synchronized(self) {
         if (_iosurfaceFlushed) return;
         _iosurfaceFlushed = YES;
+        bool remotePresent = _displayOnly && !xcmForceReadback() &&
+                             (xcmRemoteCaps() & kXcmCapRemotePresent) && xcmRemoteExt().present_texture;
         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
-            [tex syncToIOSurface];
-            if (_displayOnly) [tex displayWriteDone];
+            if (remotePresent && tex->_handle && tex->_iosurface) {
+                uint64_t seq = gRemotePresentSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+                xcmRemoteExt().present_texture(tex->_handle, IOSurfaceGetID(tex->_iosurface),
+                                               (uint32_t)tex->_width, (uint32_t)tex->_height,
+                                               (uint64_t)tex->_pixelFormat, seq,
+                                               clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 0);
+                [tex displayWriteDone];
+            } else {
+                [tex syncToIOSurface];
+                if (_displayOnly) [tex displayWriteDone];
+            }
         }
         [_dirtyIOSurfaceTextures removeAllObjects];
     }
@@ -3222,6 +3343,42 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
     if (surface) {
         XcmTexture *over = xcmNewTextureOverIOSurface(self, desc, surface, plane);
         if (over) return over;
+        if (xcmZeroReadbackIOSurfaceEnabled() && xcmRemoteExt().surface_import) {
+            CFStringRef mkey = xcmRemoteMetaKeyForPlane(plane);
+            CFTypeRef mref = mkey ? IOSurfaceCopyValue(surface, mkey) : nullptr;
+            if (mkey) CFRelease(mkey);
+            if (mref) {
+                if (CFGetTypeID(mref) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)mref) == (CFIndex)sizeof(XcmRemoteSurfaceMeta)) {
+                    XcmRemoteSurfaceMeta meta = {};
+                    CFDataGetBytes((CFDataRef)mref, CFRangeMake(0, sizeof(meta)), (UInt8 *)&meta);
+                    uint32_t curSeed = IOSurfaceGetSeed(surface);
+                    if (curSeed == meta.seed && meta.gpu_gen != 0) {
+                        MTLTextureDescriptor *rcopy = [desc copy];
+                        rcopy.storageMode = MTLStorageModeShared;
+                        Xm2vTextureDesc td;
+                        xcmFillTextureDesc(rcopy, td);
+                        Xm2vTexture *imp = xcmRemoteExt().surface_import(gXm2vDevice, IOSurfaceGetID(surface),
+                                                                         (uint32_t)plane, meta.gpu_gen, &td);
+                        if (imp) {
+                            XcmTexture *rtex = [[XcmTexture alloc] initWithHandle:imp device:self descriptor:rcopy];
+                            if (rtex) {
+                                CFRetain(surface);
+                                rtex->_iosurface = surface;
+                                rtex->_iosurfacePlane = plane;
+                                rtex->_iosurfaceSeed = curSeed;
+                                rtex->_iosurfaceSyncedIn = YES;
+                                rtex->_remoteSurfaceShared = YES;
+                                rtex->_remoteSurfaceGen = meta.gpu_gen;
+                                CFRelease(mref);
+                                return rtex;
+                            }
+                            xm2v_texture_release(imp);
+                        }
+                    }
+                }
+                CFRelease(mref);
+            }
+        }
     }
     // Force Shared storage internally so replaceRegion/getBytes sync with IOSurface directly.
     MTLTextureDescriptor *copy = [desc copy];
@@ -3807,7 +3964,13 @@ static id xcmDev_newSharedEventOpts(id self, SEL, NSUInteger options) {
 static id xcmDev_newSharedEventWithHandle(id self, SEL, MTLSharedEventHandle *handle) {
     (void)self;
     if (!gXm2vDevice || !handle || ![(id)handle isKindOfClass:[XcmSharedEventHandle class]]) return nil;
-    Xm2vSharedEvent *ev = xm2v_shared_event_new_with_handle(gXm2vDevice, ((XcmSharedEventHandle *)handle)->_handle);
+    XcmSharedEventHandle *xh = (XcmSharedEventHandle *)handle;
+    Xm2vSharedEvent *ev = nullptr;
+    if (xh->_remoteGlobalID && xcmRemoteExt().shared_event_import) {
+        ev = xcmRemoteExt().shared_event_import(gXm2vDevice, xh->_remoteGlobalID);
+    } else if (xh->_handle) {
+        ev = xm2v_shared_event_new_with_handle(gXm2vDevice, xh->_handle);
+    }
     return ev ? [[XcmSharedEvent alloc] initWithHandle:ev] : nil;
 }
 static id xcmDev_newFence(id self, SEL) {

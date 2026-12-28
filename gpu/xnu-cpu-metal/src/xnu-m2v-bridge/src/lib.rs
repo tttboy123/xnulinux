@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! C ABI bridge over `metal2vulkan` and `metal2vulkan-runtime` for xnulinux CPU Metal.
 
+#[cfg(target_os = "linux")]
+mod export_ring;
+
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
@@ -412,6 +415,11 @@ pub extern "C" fn xm2v_device_open_direct(
                 sc.no_evict = true;
             }
             opts.shader_cache = sc;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            opts.optional_device_extensions.push(ash::khr::external_memory_fd::NAME.to_owned());
+            opts.optional_device_extensions.push(ash::khr::external_semaphore_fd::NAME.to_owned());
         }
         // What the runtime would print with `eprintln!` itself without a sink (its degrade notices, a failed
         // submission's line, the `METAL2VULKAN_*` logs), and the instance's Vulkan warnings and errors. From `Info`
@@ -3247,24 +3255,116 @@ pub extern "C" fn xm2v_fence_release(f: *mut Fence) {
     release(f);
 }
 
-#[repr(C)]
-pub struct Xm2vShaderCacheStats {
-    pub hits: u64,
-    pub misses: u64,
-    pub function_hits: u64,
-    pub function_misses: u64,
-    pub render_pipeline_hits: u64,
-    pub render_pipeline_misses: u64,
-    pub writes: u64,
-    pub evictions: u64,
-    pub driver_loads: u64,
+/* ---- Server-side Linux Export Ring & Snapshot ABI (xnu_m2v_server.h) ---- */
+
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub extern "C" fn xm2v_export_ring_new(
+    dev: *mut Device,
+    width: u32,
+    height: u32,
+    slots: u32,
+) -> *mut export_ring::Xm2vExportRing {
+    guard(std::ptr::null_mut(), || {
+        let ring = export_ring::Xm2vExportRing::new(get(dev)?, width, height, slots)?;
+        Ok(boxed(ring))
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub extern "C" fn xm2v_export_ring_slot_info(
+    ring: *const export_ring::Xm2vExportRing,
+    slot: u32,
+    out: *mut export_ring::Xm2vExportSlotInfo,
+) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null out".to_string());
+        }
+        let info = get(ring)?.slot_info(slot)?;
+        unsafe { *out = info; }
+        Ok(true)
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub extern "C" fn xm2v_export_ring_blit(
+    ring: *mut export_ring::Xm2vExportRing,
+    slot: u32,
+    src: *const Texture,
+    signal_external_sem: bool,
+    wait_cpu_fence: bool,
+) -> bool {
+    guard(false, || {
+        get(ring)?.blit(slot, get(src)?, signal_external_sem, wait_cpu_fence)?;
+        Ok(true)
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub extern "C" fn xm2v_export_ring_read_slot(
+    ring: *mut export_ring::Xm2vExportRing,
+    slot: u32,
+    dst_bgra: *mut c_void,
+    dst_bytes: usize,
+) -> bool {
+    guard(false, || {
+        if dst_bgra.is_null() {
+            return Err("null dst_bgra".to_string());
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(dst_bgra.cast::<u8>(), dst_bytes) };
+        get(ring)?.read_slot(slot, slice)?;
+        Ok(true)
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub extern "C" fn xm2v_export_ring_release(ring: *mut export_ring::Xm2vExportRing) {
+    release(ring);
+}
+
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub extern "C" fn xm2v_texture_dims(
+    tex: *const Texture,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    out_fmt: *mut u64,
+) -> bool {
+    guard(false, || {
+        let t = get(tex)?;
+        if !out_w.is_null() { unsafe { *out_w = t.width() as u32; } }
+        if !out_h.is_null() { unsafe { *out_h = t.height() as u32; } }
+        if !out_fmt.is_null() { unsafe { *out_fmt = t.pixel_format().as_raw() as u64; } }
+        Ok(true)
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub extern "C" fn xm2v_texture_snapshot_bgra(
+    dev: *mut Device,
+    src: *const Texture,
+    dst_bgra: *mut c_void,
+    out_w: *mut u32,
+    out_h: *mut u32,
+    max_bytes: usize,
+) -> bool {
+    guard(false, || {
+        export_ring::snapshot_texture_bgra(get(dev)?, get(src)?, dst_bgra, out_w, out_h, max_bytes)?;
+        Ok(true)
+    })
 }
 
 #[cfg(target_os = "linux")]
 #[no_mangle]
 pub extern "C" fn xm2v_device_shader_cache_stats(
     dev: *const Device,
-    out: *mut Xm2vShaderCacheStats,
+    out: *mut export_ring::Xm2vShaderCacheStats,
 ) -> bool {
     guard(false, || {
         if out.is_null() {
@@ -3272,7 +3372,7 @@ pub extern "C" fn xm2v_device_shader_cache_stats(
         }
         let s = get(dev)?.shader_cache_statistics();
         unsafe {
-            *out = Xm2vShaderCacheStats {
+            *out = export_ring::Xm2vShaderCacheStats {
                 hits: s.hits,
                 misses: s.misses,
                 function_hits: s.function_hits,

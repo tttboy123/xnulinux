@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Reads xnu_m2v.h and writes the regular functions' two ends: gen_client.inc (the call as a message) and gen_server.inc
-# (the message as a call). What it cannot do by rule is listed in MANUAL and written by hand in client.c / server.c.
+# (the message as a call, thread-safe per-client sv_client *cl + sv_parse *P). What it cannot do by rule is listed in
+# MANUAL and written by hand in client.c / server.c.
 import os, re, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 # usage: gen.py [xnu_m2v.h]; writes beside itself
@@ -15,7 +16,7 @@ SCALARS = {'uint64_t', 'uint32_t', 'int64_t', 'bool', 'uint8_t', 'size_t', 'floa
 MANUAL = set('''xm2v_last_error xm2v_device_open xm2v_device_open_direct xm2v_device_release xm2v_device_name
 xm2v_device_max_threads_per_threadgroup xm2v_buffer_new xm2v_buffer_new_page_aligned xm2v_buffer_new_no_copy
 xm2v_buffer_new_no_copy_dealloc xm2v_buffer_release xm2v_buffer_contents xm2v_buffer_length xm2v_buffer_did_modify_range
-xm2v_texture_replace_region xm2v_texture_get_bytes xm2v_library_new_with_data xm2v_library_function_name_at
+xm2v_texture_release xm2v_texture_replace_region xm2v_texture_get_bytes xm2v_library_new_with_data xm2v_library_function_name_at
 xm2v_library_extern_function_name_at xm2v_library_new_function_specialized xm2v_library_new_function_specialized_zero_rest
 xm2v_library_new_function_with_descriptor xm2v_argument_encoder_constant_data xm2v_compute_pipeline_new_with_linked
 xm2v_render_pipeline_new xm2v_command_buffer_commit xm2v_command_buffer_wait_until_completed xm2v_command_buffer_error
@@ -95,7 +96,7 @@ for ret, name, params in protos:
         desc = [n for k, base, n in kinds if k == 'b' and base == 'Xm2vTextureDesc']
         if desc: c.append(f'    nh->fmt = {desc[0]}->pixel_format;')
         elif any(n == 'pixel_format' for k, base, n in kinds): c.append(f'    nh->fmt = pixel_format ? pixel_format : ((struct xh *){first[2]})->fmt;')
-    if isnew and name.endswith('_new_texture') or name.endswith('_new_linear_texture') or name.endswith('_ycbcr') or name.endswith('_iosurface_plane') or name in ('xm2v_texture_new_view', 'xm2v_texture_new_view_with_swizzle'):
+    if isnew and (name.endswith('_new_texture') or name.endswith('_new_linear_texture') or name.endswith('_ycbcr') or name.endswith('_iosurface_plane') or name in ('xm2v_texture_new_view', 'xm2v_texture_new_view_with_swizzle')):
         if first and first[1] == 'Xm2vBuffer': c.append(f'    nh->buf = (struct xh *){first[2]}; xr_retain(nh->buf);')
         if first and first[1] == 'Xm2vTexture': c.append(f'    nh->buf = ((struct xh *){first[2]})->buf; if (nh->buf) xr_retain(nh->buf);')
     if release or end: c.append(f'    xr_free((struct xh *){first[2]});')
@@ -112,29 +113,54 @@ for ret, name, params in protos:
     cl.append('\n'.join(c))
     s = [f'case OP_{name}: {{']
     args = []
-    if isnew: s.append('    uint64_t nid = sv_u64(&m);')
+    if isnew: s.append('    uint64_t nid = sv_u64(&P, &m);')
     for i, (k, base, n) in enumerate(kinds):
-        # a null handle after the first is the caller's (it unbinds, or the bridge says what is wrong with it); an id
-        # that names nothing is not
-        if k == 'h': s.append(f'    uint64_t i{i} = sv_u64(&m); {base} *a{i} = sv_obj(i{i}); if (!a{i}{" && i%d" % i if i else ""}) {{ sv_null(h.op, {i}); {"sv_set(nid, 0); " if isnew else ""}{"sv_answer_u64(h.req, 0); " if sync else ""}break; }}'); args.append(f'a{i}')
-        elif k == 'b': s.append(f'    {base} *a{i} = sv_blob(&m, sizeof({base}));'); args.append(f'a{i}')
-        elif k == 'z': s.append(f'    const char *a{i} = sv_str(&m);'); args.append(f'a{i}')
-        elif base in ('float', 'double'): s.append(f'    double a{i} = sv_f64(&m);'); args.append(f'({base})a{i}')
-        else: s.append(f'    uint64_t a{i} = sv_u64(&m);'); args.append(f'({base})a{i}')
+        if k == 'h':
+            getter = f'sv_tex(cl, i{i})' if base == 'Xm2vTexture' else f'sv_obj(cl, i{i})'
+            s.append(f'    uint64_t i{i} = sv_u64(&P, &m); {base} *a{i} = {getter}; if (!a{i}{" && i%d" % i if i else ""}) {{ sv_null(cl, h.op, {i}); {"sv_clear(cl, nid); " if isnew else ""}{"sv_answer_u64(cl, h.req, 0); " if sync else ""}break; }}')
+            args.append(f'a{i}')
+        elif k == 'b': s.append(f'    {base} *a{i} = sv_blob(&P, &m, sizeof({base}));'); args.append(f'a{i}')
+        elif k == 'z': s.append(f'    const char *a{i} = sv_str(&P, &m);'); args.append(f'a{i}')
+        elif base in ('float', 'double'): s.append(f'    double a{i} = sv_f64(&P, &m);'); args.append(f'({base})a{i}')
+        else: s.append(f'    uint64_t a{i} = sv_u64(&P, &m);'); args.append(f'({base})a{i}')
     call = f'{name}({", ".join(args)})'
-    s.append(f'    if (sv_bad) {{ sv_short(h.op); {"sv_set(nid, 0); " if isnew else ""}{"sv_answer_u64(h.req, 0); " if sync else ""}break; }}')
+    s.append(f'    if (P.bad) {{ sv_short(cl, h.op); {"sv_clear(cl, nid); " if isnew else ""}{"sv_answer_u64(cl, h.req, 0); " if sync else ""}break; }}')
     if isnew:
-        s.append(f'    void *o = {call}; sv_set(nid, o); if (!o) sv_fail(h.op);')
-        if sync: s.append('    sv_answer_u64(h.req, o != 0);')
-    elif sync: s.append(f'    sv_answer_u64(h.req, (uint64_t){call});')
-    elif ret == 'bool': s.append(f'    if (!{call}) sv_fail(h.op);')
+        if rbase == 'Xm2vTexture':
+            s.append(f'    Xm2vTexture *o = {call}; sv_set_tex(cl, nid, o); if (!o) sv_fail(cl, h.op);')
+        else:
+            s.append(f'    void *o = {call}; sv_set(cl, nid, o, K_{rbase}); if (!o) sv_fail(cl, h.op);')
+        if sync: s.append('    sv_answer_u64(cl, h.req, o != 0);')
+    elif sync: s.append(f'    sv_answer_u64(cl, h.req, (uint64_t){call});')
+    elif ret == 'bool': s.append(f'    if (!{call}) sv_fail(cl, h.op);')
     else: s.append(f'    {call};')
-    if release or end: s.append('    sv_set(i0, 0);')
+    if release or end: s.append('    sv_clear(cl, i0);')
     s.append('    break; }')
     sv.append('\n'.join(s))
-open('gen_ops.h', 'w').write('enum {\n    OP_NONE,\n' + ''.join(f'    OP_{n},\n' for n in ops) + '    OP_BUFFER_WRITE, OP_BUFFER_READ, OP_GET_BYTES_CHANGED, OP_COUNT\n};\n' +
-    'static const char *const op_names[] = { "none", ' + ', '.join(f'"{n[5:]}"' for n in ops) + ', "buffer_write", "buffer_read", "get_bytes_changed" };\n' +
-    'enum { K_NONE, ' + ', '.join('K_' + h for h in HANDLES) + ' };\n')
+
+EXTRA_OPS = [
+    ('OP_BUFFER_WRITE', 'buffer_write'),
+    ('OP_BUFFER_READ', 'buffer_read'),
+    ('OP_GET_BYTES_CHANGED', 'get_bytes_changed'),
+    ('OP_SURFACE_PUBLISH', 'surface_publish'),
+    ('OP_SURFACE_IMPORT', 'surface_import'),
+    ('OP_SURFACE_UNPUBLISH', 'surface_unpublish'),
+    ('OP_SURFACE_PRESENT', 'surface_present'),
+    ('OP_SHARED_EVENT_EXPORT', 'shared_event_export'),
+    ('OP_SHARED_EVENT_IMPORT', 'shared_event_import'),
+    ('OP_SHARED_EVENT_UNEXPORT', 'shared_event_unexport'),
+]
+
+open('gen_ops.h', 'w').write(
+    'enum {\n    OP_NONE,\n' +
+    ''.join(f'    OP_{n},\n' for n in ops) +
+    ''.join(f'    {op},\n' for op, _ in EXTRA_OPS) +
+    '    OP_COUNT\n};\n' +
+    'static const char *const op_names[] = { "none", ' +
+    ', '.join(f'"{n[5:]}"' for n in ops) + ', ' +
+    ', '.join(f'"{nm}"' for _, nm in EXTRA_OPS) + ' };\n' +
+    'enum { K_NONE, ' + ', '.join('K_' + h for h in HANDLES) + ', K_COUNT };\n'
+)
 open('gen_client.inc', 'w').write('\n'.join(cl) + '\n')
 open('gen_server.inc', 'w').write('\n'.join(sv) + '\n')
 # The library that is either: every function goes to the real libxnu_m2v beside it or to the remote one (switch.c).

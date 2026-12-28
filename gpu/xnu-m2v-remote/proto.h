@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// libxnu_m2v's C interface (xnu_m2v.h) over a byte stream.
+// libxnu_m2v's C interface (xnu_m2v.h) over a byte stream (v8: single-sandbox mux + VRAM surface sharing).
 //
 // A call is a message: struct xr_hdr, then its arguments in 8-byte slots (a handle is the id the caller gave the object
-// when it made it, so making an object needs no answer), strings and structures padded to 8 bytes, and for some a raw
+// when it made it, so making one needs no answer), strings and structures padded to 8 bytes, and for some a raw
 // tail. A message with req != 0 is answered: struct xr_ans with the same req, then the answer's bytes. The server also
 // sends answers nobody asked for: req == XR_CALLBACK, a shared event's notification (token, value).
 #ifndef XR_PROTO_H
 #define XR_PROTO_H
+#include <stdbool.h>
 #include <stdint.h>
 #include "gen_ops.h"
+#include "mux.h"
 struct xr_hdr { uint32_t op; uint32_t pad; uint64_t len; uint64_t req; };	// len: the bytes after the header
 struct xr_ans { uint64_t req; uint64_t len; };
 #define XR_CALLBACK (~0ull)
 #define XR_PAGE 4096ull	// the unit a buffer's changes are found and sent in
-#define XR_VERSION 7
+#define XR_VERSION 8
 #define XR_MAX_MSG ((4ull << 30) + (1 << 20))	// a buffer's first contents are one message, and a buffer is 4 GB at most
 // A page's fingerprint: what changed since it was last sent is found by comparing these.
 static inline uint64_t xr_hash(const uint8_t *p, uint64_t n) {

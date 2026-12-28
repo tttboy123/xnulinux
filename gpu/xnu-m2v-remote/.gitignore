@@ -13,3 +13,9 @@ t3-remote
 *.metallib
 gen_rename.h
 gen_switch.inc
+xm2v-server-asan
+t4-mux
+t5-surface
+t6-present-cache
+t7-client-direct
+t8-nvenc-e2e

@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// libxnu_m2v with the renderer on another machine: every function of xnu_m2v.h, sent as a message to xm2v-server there
-// (proto.h). The address is $XM2V_REMOTE or the first line of /etc/xnu-m2v-remote ("host:port").
-//
-// Objects: the caller's handle is a struct xh here, with the id the server knows the object by. Buffers keep their
-// contents in this process; a command buffer remembers the buffers its encoders name, and at commit the pages of those
-// that changed since they were last sent go first. Buffers the GPU may have written come back with the answer to
-// wait_until_completed.
+// libxnu_m2v with the renderer on another machine (v8): every function of xnu_m2v.h + Phase 1 remote extensions
+// sent as messages to xm2v-worker (proto.h / mux.h).
+// Direct TCP mode (XM2V_REMOTE=host:port) wraps client_id=1 in xm2v_mux_hdr; macOS XnuDrm bridge mode sends raw
+// xr_hdr/xr_ans to xm2v-relay which multiplexes all macOS processes onto one sandbox worker connection.
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
@@ -20,18 +17,26 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
-#ifdef XR_SWITCH	// built into the library that is either (switch.c): these are the remote ones, under other names
+#ifdef XR_SWITCH
 #include "gen_rename.h"
+#define xm2v_remote_caps xr_xm2v_remote_caps
+#define xm2v_remote_surface_publish xr_xm2v_remote_surface_publish
+#define xm2v_remote_surface_import xr_xm2v_remote_surface_import
+#define xm2v_remote_surface_unpublish xr_xm2v_remote_surface_unpublish
+#define xm2v_remote_present_texture xr_xm2v_remote_present_texture
+#define xm2v_remote_shared_event_export xr_xm2v_remote_shared_event_export
+#define xm2v_remote_shared_event_import xr_xm2v_remote_shared_event_import
+#define xm2v_remote_shared_event_unexport xr_xm2v_remote_shared_event_unexport
 #endif
 #include "xnu_m2v.h"
+#include "xm2v_remote_ext.h"
 #include "proto.h"
 #ifdef __APPLE__
 #include <IOKit/IOKitLib.h>
 #include "xnudrm_proto.h"
-static io_connect_t xr_conn;	// the bridge's user client, when that is the way to the renderer (a sandbox has no sockets)
+static io_connect_t xr_conn;
 static uint8_t *xr_kout, *xr_kin; static size_t xr_kpos, xr_klen;
 enum { XR_KCHUNK = 4 << 20 };
-// One message through kexts/XnuDrm to xm2v-relay: arg0 1 sends n bytes, 2 receives into xr_kin. The reply's payload length, or -1.
 static long xr_kcall(uint8_t *buf, uint64_t nr, uint64_t arg1, const void *p, size_t n) {
     struct xnudrm_hdr *h = (void *)buf;
     *h = (struct xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = XNUDRM_IOCTL, .arg0 = nr, .arg1 = arg1 };
@@ -45,34 +50,34 @@ static long xr_kcall(uint8_t *buf, uint64_t nr, uint64_t arg1, const void *p, si
 struct xh {
     uint64_t id;
     uint32_t kind;
-    struct xh *parent;	// an encoder's command buffer
-    struct xh *buf;	// a texture's buffer; an argument encoder's argument buffer
-    uint64_t serial;	// ids are used again: this is not
-    uint64_t fmt;	// a texture's pixel format, 0 when it was not said
-    // a buffer
+    struct xh *parent;
+    struct xh *buf;
+    uint64_t serial;
+    uint64_t fmt;
     uint8_t *mem; uint64_t len; uint64_t *hash; uint64_t opts; bool mapped;
     struct xh *last_cb; uint32_t last_idx;
-    uint64_t cached[2]; bool have[2];	// gpu address / resource id
-    // a command buffer
+    uint64_t cached[2]; bool have[2];
     struct xh **ref; uint8_t *refw; uint32_t nref, capref;
     bool committed, final, asked; uint32_t status; char *err;
 };
 
-static pthread_mutex_t xr_mu = PTHREAD_MUTEX_INITIALIZER;	// the stream out, the handles
+static pthread_mutex_t xr_mu = PTHREAD_MUTEX_INITIALIZER;
 static int xr_fd = -1;
+static bool xr_direct_mux = false; /* true when speaking xm2v_mux_hdr directly over TCP (no relay) */
+static uint64_t xr_server_caps = 0;
 static bool xr_dead;
 static uint8_t *xr_out; static size_t xr_outn; enum { XR_OUT = 1 << 20, XR_ROOM = 1 << 16 };
-static uint8_t *xr_msg;	// the message being written
+static uint8_t *xr_msg;
 static uint64_t xr_next_serial = 1, xr_next_id = 1, *xr_free_ids; static size_t xr_nfree, xr_capfree;
 static struct xh **xr_tab; static size_t xr_ntab;
 static uint64_t xr_next_req = 1, xr_cur_req;
 static pthread_cond_t xr_pending = PTHREAD_COND_INITIALIZER;
 unsigned long xm2v_remote_answers, xm2v_remote_bytes_out, xm2v_remote_bytes_in, xm2v_remote_buffer_bytes, xm2v_remote_hashed;
 
-struct waiter { uint64_t req; uint8_t *data; uint64_t len; bool done; pthread_cond_t cv; struct waiter *next; uint64_t status_of, status_serial; };	// status_of: nobody waits, the answer is the status of the command buffer with that id and serial
+struct waiter { uint64_t req; uint8_t *data; uint64_t len; bool done; pthread_cond_t cv; struct waiter *next; uint64_t status_of, status_serial; };
 static pthread_mutex_t rp_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct waiter *rp_waiters;
-static int xr_nwait;	// answers being waited for
+static int xr_nwait;
 struct notify { uint64_t token; Xm2vSharedEventNotifyFn fn; void *ctx; uint64_t value; struct notify *next; };
 static struct notify *rp_notifies; static uint64_t rp_next_token = 1;
 
@@ -83,7 +88,23 @@ static void xr_die(const char *what) {
     for (struct waiter *w = rp_waiters; w; w = w->next) { w->done = true; pthread_cond_signal(&w->cv); }
     pthread_mutex_unlock(&rp_mu);
 }
+
+static bool xr_send_raw(const void *p, size_t n) {
+    while (n && !xr_dead) {
+#ifdef MSG_NOSIGNAL
+        ssize_t r = send(xr_fd, p, n, MSG_NOSIGNAL);
+#else
+        ssize_t r = send(xr_fd, p, n, 0);
+#endif
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { xr_die("send"); return false; }
+        p = (const char *)p + r; n -= (size_t)r; xm2v_remote_bytes_out += (unsigned long)r;
+    }
+    return !xr_dead;
+}
+
 static void xr_write(const void *p, size_t n) {
+    if (!n || xr_dead) return;
 #ifdef __APPLE__
     while (xr_conn && n && !xr_dead) {
         size_t k = n < XR_KCHUNK ? n : XR_KCHUNK;
@@ -92,17 +113,13 @@ static void xr_write(const void *p, size_t n) {
     }
     if (xr_conn) return;
 #endif
-    while (n && !xr_dead) {
-#ifdef MSG_NOSIGNAL
-        ssize_t r = send(xr_fd, p, n, MSG_NOSIGNAL);
-#else
-        ssize_t r = send(xr_fd, p, n, 0);
-#endif
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) { xr_die("send"); return; }
-        p = (const char *)p + r; n -= r; xm2v_remote_bytes_out += r;
+    if (xr_direct_mux) {
+        struct xm2v_mux_hdr mh = { .client_id = 1, .type_flags = MUX_DATA, .len = n };
+        if (!xr_send_raw(&mh, sizeof mh)) return;
     }
+    xr_send_raw(p, n);
 }
+
 static void xr_flush(void) { if (xr_outn) { xr_write(xr_out, xr_outn); xr_outn = 0; } }
 static void xr_lock(void) { pthread_mutex_lock(&xr_mu); }
 static void xr_unlock(void) { pthread_mutex_unlock(&xr_mu); }
@@ -127,7 +144,7 @@ static void xr_free(struct xh *h) {
     h->id = 0; h->kind = 0;
     free(h);
 }
-static void xr_retain(struct xh *h) { (void)h; }	// the caller keeps a texture's buffer for as long as the texture
+static void xr_retain(struct xh *h) { (void)h; }
 
 static uint8_t *xr_begin(uint32_t op, uint64_t req) {
     if (xr_outn + XR_ROOM > XR_OUT) xr_flush();
@@ -139,7 +156,7 @@ static uint8_t *xr_begin(uint32_t op, uint64_t req) {
 }
 static uint8_t *xr_u64(uint8_t *m, uint64_t v) { memcpy(m, &v, 8); return m + 8; }
 static uint8_t *xr_f64(uint8_t *m, double v) { memcpy(m, &v, 8); return m + 8; }
-static uint8_t *xr_bytes(uint8_t *m, const void *p, size_t n) {	// small ones only (XR_ROOM)
+static uint8_t *xr_bytes(uint8_t *m, const void *p, size_t n) {
     if (m + n + 8 > xr_out + XR_OUT) { fprintf(stderr, "xm2v remote: a message too long\n"); abort(); }
     memcpy(m, p, n); memset(m + n, 0, -n & 7); return m + ((n + 7) & ~7ul);
 }
@@ -147,13 +164,13 @@ static uint8_t *xr_str(uint8_t *m, const char *s) {
     if (!s) return xr_u64(m, ~0ull);
     size_t n = strlen(s) + 1; m = xr_u64(m, n); return xr_bytes(m, s, n);
 }
-static void xr_end_raw(uint8_t *m, const void *raw, uint64_t n) {	// the message ends with n bytes from elsewhere
+static void xr_end_raw(uint8_t *m, const void *raw, uint64_t n) {
     uint64_t len = (uint64_t)(m - xr_msg) - sizeof(struct xr_hdr) + n;
     memcpy(xr_msg + 8, &len, 8);
-    xr_outn = m - xr_out;
+    xr_outn = (size_t)(m - xr_out);
     if (!n) return;
-    if (n <= 4096 && xr_outn + n <= XR_OUT) { memcpy(xr_out + xr_outn, raw, n); xr_outn += n; return; }
-    xr_flush(); xr_write(raw, n);
+    if (n <= 4096 && xr_outn + n <= XR_OUT) { memcpy(xr_out + xr_outn, raw, n); xr_outn += (size_t)n; return; }
+    xr_flush(); xr_write(raw, (size_t)n);
 }
 static void xr_end(uint8_t *m) { xr_end_raw(m, 0, 0); }
 static uint64_t xr_req(void) {
@@ -165,7 +182,6 @@ static uint64_t xr_req(void) {
     pthread_mutex_unlock(&rp_mu);
     return w->req;
 }
-// Sends what is written, lets go of the stream and waits for the answer. The answer is the caller's to free.
 static uint8_t *xr_wait(uint64_t req, uint64_t *len) {
     xr_flush(); xr_unlock();
     pthread_mutex_lock(&rp_mu);
@@ -188,6 +204,19 @@ static uint64_t xr_wait_u64(uint64_t req) {
 
 static void xr_took_status_id(uint64_t id, uint64_t serial, uint8_t *d, uint64_t len);
 static void *xr_notify_thread(void *p) { struct notify *n = p; n->fn(n->ctx, n->value); free(n); return 0; }
+
+static bool xr_recv_raw(void *p, size_t n) {
+    while (n) {
+        ssize_t r = recv(xr_fd, p, n, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        p = (char *)p + r; n -= (size_t)r; xm2v_remote_bytes_in += (unsigned long)r;
+    }
+    return true;
+}
+
+/* Direct TCP mux demux buffer (used only when xr_direct_mux == true) */
+static uint8_t *dmux_buf; static size_t dmux_pos, dmux_len, dmux_cap;
 static bool xr_read(void *p, size_t n) {
 #ifdef __APPLE__
     unsigned idle = 0;
@@ -195,22 +224,46 @@ static bool xr_read(void *p, size_t n) {
         if (xr_kpos < xr_klen) { size_t k = xr_klen - xr_kpos < n ? xr_klen - xr_kpos : n; memcpy(p, xr_kin + sizeof(struct xnudrm_hdr) + xr_kpos, k); xr_kpos += k; p = (char *)p + k; n -= k; xm2v_remote_bytes_in += k; idle = 0; continue; }
         long r = xr_kcall(xr_kin, 2, XNUDRM_MAX_MSG - 4096, 0, 0);
         if (r < 0) return false;
-        xr_kpos = 0; xr_klen = r;
-        // nothing there: ask again soon while somebody waits for an answer, now and then otherwise (a shared event's notification)
+        xr_kpos = 0; xr_klen = (size_t)r;
         if (!r) { if (xr_nwait || idle < 20) { usleep(idle++ < 50 ? 30 : 200); } else usleep(4000); }
     }
     if (xr_conn) return true;
 #endif
-    while (n) { ssize_t r = recv(xr_fd, p, n, 0); if (r < 0 && errno == EINTR) continue; if (r <= 0) return false; p = (char *)p + r; n -= r; xm2v_remote_bytes_in += r; }
-    return true;
+    if (xr_direct_mux) {
+        while (n) {
+            if (dmux_pos < dmux_len) {
+                size_t k = dmux_len - dmux_pos < n ? dmux_len - dmux_pos : n;
+                memcpy(p, dmux_buf + dmux_pos, k);
+                dmux_pos += k; p = (char *)p + k; n -= k;
+                continue;
+            }
+            struct xm2v_mux_hdr mh;
+            if (!xr_recv_raw(&mh, sizeof mh)) return false;
+            if (mh.len > dmux_cap) {
+                size_t nc = (size_t)mh.len + 64;
+                uint8_t *nb = realloc(dmux_buf, nc);
+                if (!nb) return false;
+                dmux_buf = nb; dmux_cap = nc;
+            }
+            if (mh.len && !xr_recv_raw(dmux_buf, (size_t)mh.len)) return false;
+            if (XM2V_MUX_TYPE(mh.type_flags) == MUX_DATA && mh.client_id == 1) {
+                dmux_pos = 0; dmux_len = (size_t)mh.len;
+            } else if (XM2V_MUX_TYPE(mh.type_flags) == MUX_CLOSE && mh.client_id == 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return xr_recv_raw(p, n);
 }
+
 static void *xr_reader(void *unused) {
     (void)unused;
     for (;;) {
         struct xr_ans a;
         if (!xr_read(&a, sizeof a)) break;
         uint8_t *d = malloc(a.len + 8);
-        if (!xr_read(d, a.len)) break;
+        if (!xr_read(d, (size_t)a.len)) { free(d); break; }
         pthread_mutex_lock(&rp_mu);
         if (a.req == XR_CALLBACK) {
             uint64_t token, value; memcpy(&token, d, 8); memcpy(&value, d + 8, 8); free(d);
@@ -220,7 +273,7 @@ static void *xr_reader(void *unused) {
         } else {
             struct waiter **pw = &rp_waiters, *w;
             while ((w = *pw) && w->req != a.req) pw = &w->next;
-            if (w && w->status_of) {	// asked without waiting (xm2v_command_buffer_status)
+            if (w && w->status_of) {
                 uint64_t id = w->status_of, serial = w->status_serial; *pw = w->next; pthread_cond_destroy(&w->cv); free(w);
                 pthread_mutex_unlock(&rp_mu);
                 xr_took_status_id(id, serial, d, a.len); free(d);
@@ -233,7 +286,6 @@ static void *xr_reader(void *unused) {
     xr_die("recv");
     return 0;
 }
-// What is written and not sent goes within a millisecond, whatever the caller does next.
 static void *xr_flusher(void *unused) {
     (void)unused;
     for (;;) {
@@ -251,12 +303,11 @@ static void *xr_flusher(void *unused) {
 static uint64_t xr_pages(uint64_t len) { return (len + XR_PAGE - 1) / XR_PAGE; }
 static uint64_t xr_page_len(const struct xh *b, uint64_t page) { uint64_t o = page * XR_PAGE; return b->len - o < XR_PAGE ? b->len - o : XR_PAGE; }
 static void xr_hash_all(struct xh *b) { for (uint64_t i = 0, n = xr_pages(b->len); i < n; i++) b->hash[i] = xr_hash(b->mem + i * XR_PAGE, xr_page_len(b, i)); }
-static bool xr_cpu_visible(const struct xh *b) { return ((b->opts >> 4) & 15) != 2; }	// not MTLStorageModePrivate
-// Sends the pages of a buffer that are not what the server has.
+static bool xr_cpu_visible(const struct xh *b) { return ((b->opts >> 4) & 15) != 2; }
 static void xr_sync_buffer(struct xh *b) {
     if (!b->mem || !xr_cpu_visible(b)) return;
     uint64_t n = xr_pages(b->len), run = ~0ull;
-    xm2v_remote_hashed += b->len;
+    xm2v_remote_hashed += (unsigned long)b->len;
     for (uint64_t i = 0; i <= n; i++) {
         bool dirty = false;
         if (i < n) { uint64_t h = xr_hash(b->mem + i * XR_PAGE, xr_page_len(b, i)); if (h != b->hash[i]) { b->hash[i] = h; dirty = true; } }
@@ -266,7 +317,7 @@ static void xr_sync_buffer(struct xh *b) {
         uint8_t *m = xr_begin(OP_BUFFER_WRITE, 0);
         m = xr_u64(m, b->id); m = xr_u64(m, off); m = xr_u64(m, len);
         xr_end_raw(m, b->mem + off, len);
-        xm2v_remote_buffer_bytes += len;
+        xm2v_remote_buffer_bytes += (unsigned long)len;
         run = ~0ull;
     }
 }
@@ -278,17 +329,14 @@ static void xr_ref_buffer(struct xh *owner, struct xh *b, bool write) {
     if (cb->nref == cb->capref) { cb->capref = cb->capref ? cb->capref * 2 : 16; cb->ref = realloc(cb->ref, cb->capref * sizeof *cb->ref); cb->refw = realloc(cb->refw, cb->capref); }
     b->last_cb = cb; b->last_idx = cb->nref; cb->ref[cb->nref] = b; cb->refw[cb->nref++] = write;
 }
-// A texture over a buffer: the buffer is what goes and comes. Written only where the GPU may write the texture: a buffer
-// that is only sampled is not looked through for changes after every frame.
 static void xr_ref_texture(struct xh *owner, struct xh *t, bool write) { if (t && t->buf) xr_ref_buffer(owner, t->buf, write); }
-// Takes changed ranges of buffers from an answer: (id, offset, length, bytes) until the end.
 static void xr_take_ranges(const uint8_t *d, const uint8_t *end, struct xh *only) {
     while (d + 24 <= end) {
         uint64_t id, off, len; memcpy(&id, d, 8); memcpy(&off, d + 8, 8); memcpy(&len, d + 16, 8); d += 24;
         struct xh *b = only ? only : id < xr_ntab ? xr_tab[id] : 0;
         if (len > (uint64_t)(end - d)) break;
         if (b && b->kind == K_Xm2vBuffer && b->mem && off <= b->len && len <= b->len - off) {
-            memcpy(b->mem + off, d, len);
+            memcpy(b->mem + off, d, (size_t)len);
             if (!only) for (uint64_t p = off / XR_PAGE; p * XR_PAGE < off + len; p++) b->hash[p] = xr_hash(b->mem + p * XR_PAGE, xr_page_len(b, p));
         }
         d += (len + 7) & ~7ull;
@@ -300,17 +348,17 @@ static Xm2vBuffer *xr_buffer_new(Xm2vDevice *dev, uint64_t length, uint64_t opts
     xr_lock();
     struct xh *b = xr_new(K_Xm2vBuffer, 0);
     b->len = length; b->opts = opts;
-    if (length >= 16384) { b->mem = mmap(0, (length + 16383) & ~16383ull, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); b->mapped = true; if (b->mem == MAP_FAILED) b->mem = 0; }
-    else b->mem = calloc(1, (length + 63) & ~63ull);
+    if (length >= 16384) { b->mem = mmap(0, (size_t)((length + 16383) & ~16383ull), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); b->mapped = true; if (b->mem == MAP_FAILED) b->mem = 0; }
+    else b->mem = calloc(1, (size_t)((length + 63) & ~63ull));
     if (!b->mem) { xr_free(b); xr_unlock(); return 0; }
-    b->hash = malloc(xr_pages(length) * 8);
+    b->hash = malloc((size_t)xr_pages(length) * 8);
     uint8_t *m = xr_begin(OP_xm2v_buffer_new, 0);
     m = xr_u64(m, b->id); m = xr_u64(m, XID(dev)); m = xr_u64(m, length); m = xr_u64(m, opts); m = xr_u64(m, aligned); m = xr_u64(m, bytes != 0);
     if (bytes) {
-        memcpy(b->mem, bytes, length); xr_hash_all(b);
-        xr_end_raw(m, b->mem, length); xm2v_remote_buffer_bytes += length;
+        memcpy(b->mem, bytes, (size_t)length); xr_hash_all(b);
+        xr_end_raw(m, b->mem, length); xm2v_remote_buffer_bytes += (unsigned long)length;
     } else {
-        uint64_t z = 0, zl = 0;	// the server's copy starts as zeroes too
+        uint64_t z = 0, zl = 0;
         static uint8_t zero[XR_PAGE];
         for (uint64_t i = 0, n = xr_pages(length); i < n; i++) { uint64_t l = xr_page_len(b, i); if (l != zl) { z = xr_hash(zero, l); zl = l; } b->hash[i] = z; }
         xr_end(m);
@@ -320,7 +368,6 @@ static Xm2vBuffer *xr_buffer_new(Xm2vDevice *dev, uint64_t length, uint64_t opts
 }
 Xm2vBuffer *xm2v_buffer_new(Xm2vDevice *dev, uint64_t length, uint64_t opts, const void *bytes) { return xr_buffer_new(dev, length, opts, bytes, 0); }
 Xm2vBuffer *xm2v_buffer_new_page_aligned(Xm2vDevice *dev, uint64_t length, uint64_t opts, const void *bytes) { return xr_buffer_new(dev, length, opts, bytes, 1); }
-// The caller's memory cannot be the GPU's here: no such buffer, and the caller copies (or maps this one's contents over its own).
 Xm2vBuffer *xm2v_buffer_new_no_copy(Xm2vDevice *dev, void *ptr, uint64_t length, uint64_t opts) { (void)dev; (void)ptr; (void)length; (void)opts; return 0; }
 Xm2vBuffer *xm2v_buffer_new_no_copy_dealloc(Xm2vDevice *dev, void *ptr, uint64_t length, uint64_t opts, Xm2vDeallocatorFn fn, void *ctx) {
     (void)dev; (void)ptr; (void)length; (void)opts; (void)fn; (void)ctx; return 0;
@@ -332,9 +379,16 @@ void xm2v_buffer_release(Xm2vBuffer *buf) {
     xr_free((struct xh *)buf);
     xr_unlock();
 }
+void xm2v_texture_release(Xm2vTexture *tex) {
+    if (!tex) return;
+    xr_lock();
+    uint8_t *m = xr_begin(OP_xm2v_texture_release, 0); m = xr_u64(m, XID(tex)); xr_end(m);
+    xr_free((struct xh *)tex);
+    xr_unlock();
+}
 void *xm2v_buffer_contents(const Xm2vBuffer *buf) { return buf ? ((const struct xh *)buf)->mem : 0; }
 uint64_t xm2v_buffer_length(const Xm2vBuffer *buf) { return buf ? ((const struct xh *)buf)->len : 0; }
-void xm2v_buffer_did_modify_range(const Xm2vBuffer *buf, uint64_t location, uint64_t length) { (void)buf; (void)location; (void)length; }	// found at commit
+void xm2v_buffer_did_modify_range(const Xm2vBuffer *buf, uint64_t location, uint64_t length) { (void)buf; (void)location; (void)length; }
 static uint64_t xr_cached_u64(struct xh *h, int which, uint32_t op) {
     if (!h) return 0;
     xr_lock();
@@ -357,7 +411,7 @@ const char *xm2v_last_error(void) {
     uint8_t *m = xr_begin(OP_xm2v_last_error, xr_req()); uint64_t req = xr_cur_req; xr_end(m);
     uint64_t len; uint8_t *d = xr_wait(req, &len);
     if (len >= sizeof xr_err) len = sizeof xr_err - 1;
-    if (d) memcpy(xr_err, d, len);
+    if (d) memcpy(xr_err, d, (size_t)len);
     xr_err[d ? len : 0] = 0; free(d);
     return xr_err;
 }
@@ -369,14 +423,15 @@ static bool xr_connect(void) {
     char addr[256] = "";
     const char *e = getenv("XM2V_REMOTE");
 #ifdef __APPLE__
-    if (!e) {	// through the bridge: xm2v-relay on the host knows where the renderer is
+    if (!e) {
         io_service_t sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuCpuMetalAccelerator"));
         if (!sv) sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuDrm"));
         kern_return_t kr = sv ? IOServiceOpen(sv, mach_task_self(), XNUDRM_CONNECT_TYPE, &xr_conn) : KERN_FAILURE;
         if (sv) IOObjectRelease(sv);
         if (kr != KERN_SUCCESS) { xr_conn = 0; snprintf(xr_err, sizeof xr_err, "no way to the renderer: the bridge's user client did not open (%#x)", kr); return false; }
         xr_kout = malloc(sizeof(struct xnudrm_hdr) + XNUDRM_MAX_MSG); xr_kin = malloc(sizeof(struct xnudrm_hdr) + XNUDRM_MAX_MSG);
-        xr_fd = 0;	// "connected"
+        xr_fd = 0;
+        xr_direct_mux = false;
         xr_start_threads();
         return true;
     }
@@ -397,9 +452,29 @@ static bool xr_connect(void) {
 #endif
     int sz = 4 << 20; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
     xr_fd = fd;
+    xr_direct_mux = true;
+
+    /* v8 direct single-client handshake + MUX_OPEN(1) */
+    struct xr_hello hello = {
+        .magic = XM2V_MUX_MAGIC, .version = XR_VERSION,
+        .caps = XM2V_CAP_MUX | XM2V_CAP_REMOTE_IOSURFACE | XM2V_CAP_REMOTE_PRESENT |
+                XM2V_CAP_SHARED_EVENT_XPROC | XM2V_CAP_ON_DEMAND_SCREENSHOT,
+        .sandbox_id = 0, .max_clients = 16, .flags = XM2V_HELLO_FLAG_DIRECT_SINGLE,
+    };
+    if (!xr_send_raw(&hello, sizeof hello)) { close(fd); xr_fd = -1; return false; }
+    struct xr_hello ack;
+    if (!xr_recv_raw(&ack, sizeof ack) || ack.magic != XM2V_MUX_MAGIC || ack.version != XR_VERSION) {
+        snprintf(xr_err, sizeof xr_err, "renderer protocol version mismatch");
+        close(fd); xr_fd = -1; return false;
+    }
+    xr_server_caps = ack.caps;
+    struct xm2v_mux_hdr om = { .client_id = 1, .type_flags = MUX_OPEN, .len = 0 };
+    if (!xr_send_raw(&om, sizeof om)) { close(fd); xr_fd = -1; return false; }
+
     xr_start_threads();
     return true;
 }
+
 Xm2vDevice *xm2v_device_open_direct(const char *loader, void *pfn, const char *icd, const char *cache) {
     (void)loader; (void)pfn; (void)icd; (void)cache;
     xr_lock();
@@ -407,16 +482,21 @@ Xm2vDevice *xm2v_device_open_direct(const char *loader, void *pfn, const char *i
     struct xh *d = xr_new(K_Xm2vDevice, 0);
     uint8_t *m = xr_begin(OP_xm2v_device_open, xr_req()); uint64_t req = xr_cur_req;
     m = xr_u64(m, d->id); m = xr_u64(m, XR_VERSION); xr_end(m);
-    if (!xr_wait_u64(req)) { snprintf(xr_err, sizeof xr_err, "the renderer could not open its device"); return 0; }
+    uint64_t len = 0; uint8_t *ans = xr_wait(req, &len);
+    uint64_t ok = 0;
+    if (ans && len >= 8) memcpy(&ok, ans, 8);
+    if (ans && len >= 16) memcpy(&xr_server_caps, ans + 8, 8);
+    free(ans);
+    if (!ok) { snprintf(xr_err, sizeof xr_err, "the renderer could not open its device"); return 0; }
     return (Xm2vDevice *)d;
 }
 Xm2vDevice *xm2v_device_open(const char *loader, const char *icd, const char *cache) { return xm2v_device_open_direct(loader, 0, icd, cache); }
 void xm2v_device_release(Xm2vDevice *dev) { (void)dev; }
-// An answer that is a string, as the functions with (out, size) give it.
+
 static size_t xr_string(uint8_t *d, uint64_t len, char *out, size_t size) {
     if (!d) return 0;
-    if (out && size) { size_t n = len < size - 1 ? len : size - 1; memcpy(out, d, n); out[n] = 0; }
-    free(d); return len;
+    if (out && size) { size_t n = len < size - 1 ? (size_t)len : size - 1; memcpy(out, d, n); out[n] = 0; }
+    free(d); return (size_t)len;
 }
 static size_t xr_ask_string(uint32_t op, uint64_t a, uint64_t b, char *out, size_t size) {
     xr_lock();
@@ -435,7 +515,7 @@ bool xm2v_device_max_threads_per_threadgroup(const Xm2vDevice *dev, uint64_t out
     free(d); return ok;
 }
 bool xm2v_pixel_format_is_ycbcr(uint64_t pf) {
-    static uint8_t known[1024];	// 0 not asked, 1 no, 2 yes
+    static uint8_t known[1024];
     if (pf < 1024 && known[pf]) return known[pf] == 2;
     if (xr_fd < 0) return false;
     xr_lock();
@@ -447,8 +527,6 @@ bool xm2v_pixel_format_is_ycbcr(uint64_t pf) {
 
 /* ---- textures ---- */
 
-// A pixel format's block: its width and height in pixels and its bytes (MTLPixelFormat's numbers). Not the PVRTC ones
-// (no rows: bytes_per_row is 0) nor depth with stencil, which are not read or written as one.
 static bool xr_fmt_block(uint64_t fmt, unsigned *bw, unsigned *bh, unsigned *bytes) {
     switch (fmt) {
     case 1: case 10: case 11: case 12: case 13: case 14: case 253: *bw = 1; *bh = 1; *bytes = 1; return true;
@@ -484,9 +562,6 @@ static bool xr_fmt_block(uint64_t fmt, unsigned *bw, unsigned *bh, unsigned *byt
     }
     return false;
 }
-// Where a region's bytes lie in the caller's memory: its rows alone, for a format whose bytes are known (the caller has
-// no more than up to the last row's end, and a compressed format's rows are rows of blocks). Otherwise as the bridge
-// takes it: bytes_per_row * height.
 static bool xr_tex_layout(const Xm2vTexture *tex, struct xr_lay *L, uint64_t bpr, uint64_t bpi, uint64_t w, uint64_t h, uint64_t d) {
     unsigned bw, bh, bytes;
     if (w && w <= (1u << 20) && h <= (1u << 20) && xr_fmt_block(((const struct xh *)tex)->fmt, &bw, &bh, &bytes) &&
@@ -498,7 +573,7 @@ bool xm2v_texture_replace_region(const Xm2vTexture *tex, uint64_t x, uint64_t y,
     struct xr_lay L;
     if (!tex || !bytes || !xr_tex_layout(tex, &L, bpr, bpi, w, h, d)) return false;
     uint8_t *packed = 0;
-    if (!xr_lay_dense(&L)) { packed = malloc(L.packed + 8); if (!packed) return false; xr_lay_pack(&L, packed, bytes); }
+    if (!xr_lay_dense(&L)) { packed = malloc((size_t)L.packed + 8); if (!packed) return false; xr_lay_pack(&L, packed, bytes); }
     xr_lock();
     uint8_t *m = xr_begin(OP_xm2v_texture_replace_region, 0);
     uint64_t a[13] = { XID(tex), x, y, z, w, h, d, mip, slice, bpr, bpi, L.rowlen, L.rows };
@@ -508,16 +583,12 @@ bool xm2v_texture_replace_region(const Xm2vTexture *tex, uint64_t x, uint64_t y,
     free(packed);
     return true;
 }
-// A read-back of a page or more says what the destination holds now (a fingerprint for each XR_PAGE of it), and only the
-// pages that differ come back: a frame read into the surface it was read into before is mostly what is already there.
-// Only the region's rows are the texture's: what lies between them and after them in the caller's memory stays.
 bool xm2v_texture_get_bytes(const Xm2vTexture *tex, void *out, uint64_t bpr, uint64_t bpi, uint64_t x, uint64_t y, uint64_t z,
                             uint64_t w, uint64_t h, uint64_t d, uint64_t mip, uint64_t slice) {
     struct xr_lay L;
     if (!tex || !out || !xr_tex_layout(tex, &L, bpr, bpi, w, h, d)) return false;
     bool dense = xr_lay_dense(&L);
     uint64_t n = L.packed, a[13] = { XID(tex), bpr, bpi, x, y, z, w, h, d, mip, slice, L.rowlen, L.rows };
-    // To compare: while the file /var/tmp/xm2v-read-whole exists, every read-back comes whole.
     static unsigned calls; static bool whole;
     if (!(calls++ & 63)) whole = access("/var/tmp/xm2v-read-whole", F_OK) == 0;
     if (whole || n < 16 * XR_PAGE) {
@@ -526,11 +597,11 @@ bool xm2v_texture_get_bytes(const Xm2vTexture *tex, void *out, uint64_t bpr, uin
         m = xr_bytes(m, a, sizeof a); xr_end(m);
         uint64_t len; uint8_t *p = xr_wait(req, &len);
         bool ok = p && len == 8 + n && p[0];
-        if (ok) { if (dense) memcpy(out, p + 8, n); else xr_lay_unpack(&L, out, p + 8); }
+        if (ok) { if (dense) memcpy(out, p + 8, (size_t)n); else xr_lay_unpack(&L, out, p + 8); }
         free(p); return ok;
     }
-    uint8_t *packed = dense ? out : malloc(n + 8);	// what the rows hold now
-    uint64_t pages = (n + XR_PAGE - 1) / XR_PAGE, *have = malloc(pages * 8);
+    uint8_t *packed = dense ? out : malloc((size_t)n + 8);
+    uint64_t pages = (n + XR_PAGE - 1) / XR_PAGE, *have = malloc((size_t)pages * 8);
     if (!packed || !have) { if (!dense) free(packed); free(have); return false; }
     if (!dense) xr_lay_pack(&L, packed, out);
     for (uint64_t i = 0; i < pages; i++) have[i] = xr_hash(packed + i * XR_PAGE, n - i * XR_PAGE < XR_PAGE ? n - i * XR_PAGE : XR_PAGE);
@@ -541,18 +612,102 @@ bool xm2v_texture_get_bytes(const Xm2vTexture *tex, void *out, uint64_t bpr, uin
     free(have);
     uint64_t len; uint8_t *p = xr_wait(req, &len);
     bool ok = p && len >= 8 && p[0];
-    for (uint8_t *q = p + 8, *end = p + len; ok && q + 16 <= end; ) {	// (offset, length, bytes) until the end
+    for (uint8_t *q = p + 8, *end = p + len; ok && q + 16 <= end; ) {
         uint64_t off, l; memcpy(&off, q, 8); memcpy(&l, q + 8, 8); q += 16;
         if (off > n || l > n - off || l > (uint64_t)(end - q)) { ok = false; break; }
-        if (dense) memcpy((uint8_t *)out + off, q, l); else xr_lay_put(&L, out, off, q, l);
+        if (dense) memcpy((uint8_t *)out + off, q, (size_t)l); else xr_lay_put(&L, out, off, q, l);
         q += (l + 7) & ~7ull;
     }
     free(p); return ok;
 }
 
+/* ---- Phase 1 Remote Extensions (xm2v_remote_ext.h) ---- */
+
+uint64_t xm2v_remote_caps(void) { return xr_server_caps; }
+
+bool xm2v_remote_surface_publish(Xm2vTexture *tex, uint32_t surface_id, uint32_t plane,
+                                 uint64_t gpu_gen, uint32_t width, uint32_t height,
+                                 uint64_t pixel_format) {
+    if (!tex || !surface_id || xr_fd < 0 || xr_dead) return false;
+    xr_lock();
+    uint8_t *m = xr_begin(OP_SURFACE_PUBLISH, xr_req()); uint64_t req = xr_cur_req;
+    m = xr_u64(m, surface_id); m = xr_u64(m, plane); m = xr_u64(m, XID(tex));
+    m = xr_u64(m, gpu_gen); m = xr_u64(m, width); m = xr_u64(m, height); m = xr_u64(m, pixel_format);
+    xr_end(m);
+    return xr_wait_u64(req) != 0;
+}
+
+Xm2vTexture *xm2v_remote_surface_import(Xm2vDevice *dev, uint32_t surface_id, uint32_t plane,
+                                        uint64_t expected_gen, const Xm2vTextureDesc *desc) {
+    if (!dev || !surface_id || !desc || xr_fd < 0 || xr_dead) return NULL;
+    xr_lock();
+    struct xh *nh = xr_new(K_Xm2vTexture, 0);
+    nh->fmt = desc->pixel_format;
+    uint8_t *m = xr_begin(OP_SURFACE_IMPORT, xr_req()); uint64_t req = xr_cur_req;
+    m = xr_u64(m, nh->id); m = xr_u64(m, XID(dev)); m = xr_u64(m, surface_id);
+    m = xr_u64(m, plane); m = xr_u64(m, expected_gen);
+    m = xr_bytes(m, desc, sizeof *desc);
+    xr_end(m);
+    if (!xr_wait_u64(req)) { xr_lock(); xr_free(nh); xr_unlock(); return NULL; }
+    return (Xm2vTexture *)nh;
+}
+
+bool xm2v_remote_surface_unpublish(uint32_t surface_id, uint32_t plane, uint64_t gpu_gen) {
+    if (!surface_id || xr_fd < 0 || xr_dead) return false;
+    xr_lock();
+    uint8_t *m = xr_begin(OP_SURFACE_UNPUBLISH, 0);
+    m = xr_u64(m, surface_id); m = xr_u64(m, plane); m = xr_u64(m, gpu_gen);
+    xr_end(m);
+    xr_unlock();
+    return true;
+}
+
+bool xm2v_remote_present_texture(Xm2vTexture *tex, uint32_t surface_id, uint32_t width,
+                                 uint32_t height, uint64_t pixel_format,
+                                 uint64_t frame_seq, uint64_t pts_ns, uint64_t flags) {
+    if (!tex || xr_fd < 0 || xr_dead) return false;
+    xr_lock();
+    uint8_t *m = xr_begin(OP_SURFACE_PRESENT, 0);
+    m = xr_u64(m, XID(tex)); m = xr_u64(m, surface_id);
+    m = xr_u64(m, width); m = xr_u64(m, height); m = xr_u64(m, pixel_format);
+    m = xr_u64(m, frame_seq); m = xr_u64(m, pts_ns); m = xr_u64(m, flags);
+    xr_end(m);
+    xr_flush();
+    xr_unlock();
+    return true;
+}
+
+uint64_t xm2v_remote_shared_event_export(const Xm2vSharedEvent *ev) {
+    if (!ev || xr_fd < 0 || xr_dead) return 0;
+    xr_lock();
+    uint8_t *m = xr_begin(OP_SHARED_EVENT_EXPORT, xr_req()); uint64_t req = xr_cur_req;
+    m = xr_u64(m, XID(ev)); xr_end(m);
+    return xr_wait_u64(req);
+}
+
+Xm2vSharedEvent *xm2v_remote_shared_event_import(Xm2vDevice *dev, uint64_t global_ev_id) {
+    if (!dev || !global_ev_id || xr_fd < 0 || xr_dead) return NULL;
+    xr_lock();
+    struct xh *nh = xr_new(K_Xm2vSharedEvent, 0);
+    uint8_t *m = xr_begin(OP_SHARED_EVENT_IMPORT, xr_req()); uint64_t req = xr_cur_req;
+    m = xr_u64(m, nh->id); m = xr_u64(m, XID(dev)); m = xr_u64(m, global_ev_id);
+    xr_end(m);
+    if (!xr_wait_u64(req)) { xr_lock(); xr_free(nh); xr_unlock(); return NULL; }
+    return (Xm2vSharedEvent *)nh;
+}
+
+bool xm2v_remote_shared_event_unexport(uint64_t global_ev_id) {
+    if (!global_ev_id || xr_fd < 0 || xr_dead) return false;
+    xr_lock();
+    uint8_t *m = xr_begin(OP_SHARED_EVENT_UNEXPORT, 0);
+    m = xr_u64(m, global_ev_id); xr_end(m);
+    xr_unlock();
+    return true;
+}
+
 /* ---- libraries, functions, pipelines ---- */
 
-static Xm2vLibrary *xr_sync_new(struct xh *nh, uint64_t req) {	// with the stream held; lets go of it
+static Xm2vLibrary *xr_sync_new(struct xh *nh, uint64_t req) {
     if (xr_wait_u64(req)) return (Xm2vLibrary *)nh;
     xr_lock(); xr_free(nh); xr_unlock(); return 0;
 }
@@ -567,7 +722,7 @@ static Xm2vFunction *xr_function_special(uint64_t variant, Xm2vLibrary *lib, con
                                          const Xm2vConstant *c, uint32_t count, uint64_t options) {
     xr_lock();
     struct xh *nh = xr_new(K_Xm2vFunction, 0);
-    xr_flush();	// room for the constants
+    xr_flush();
     uint8_t *m = xr_begin(OP_xm2v_library_new_function_with_descriptor, xr_req()); uint64_t req = xr_cur_req;
     m = xr_u64(m, nh->id); m = xr_u64(m, XID(lib)); m = xr_u64(m, variant); m = xr_u64(m, options); m = xr_u64(m, count);
     m = xr_str(m, name); m = xr_str(m, special);
@@ -611,7 +766,7 @@ Xm2vRenderPipeline *xm2v_render_pipeline_new(Xm2vDevice *dev, const Xm2vRenderPi
     return (Xm2vRenderPipeline *)xr_sync_new(nh, req);
 }
 
-/* ---- argument encoders: the server writes the buffer; what it wrote comes back with the answer ---- */
+/* ---- argument encoders ---- */
 
 static bool xr_arg_set(uint32_t op, const Xm2vArgumentEncoder *enc, uint64_t a, uint64_t b, uint64_t c) {
     struct xh *e = (struct xh *)enc;
@@ -646,7 +801,7 @@ void *xm2v_argument_encoder_constant_data(const Xm2vArgumentEncoder *enc, uint32
     if (!e || !e->buf) return 0;
     xr_lock();
     uint8_t *m = xr_begin(OP_xm2v_argument_encoder_constant_data, xr_req()); uint64_t req = xr_cur_req; m = xr_u64(m, e->id); m = xr_u64(m, index); xr_end(m);
-    uint64_t off = xr_wait_u64(req) - 1;	// 0: none
+    uint64_t off = xr_wait_u64(req) - 1;
     return off < e->buf->len ? e->buf->mem + off : 0;
 }
 
@@ -677,8 +832,6 @@ bool xm2v_command_buffer_commit(Xm2vCommandBuffer *c) {
     xr_unlock();
     return true;
 }
-// The answer to a wait or a status: status, the error's text, then the buffers the GPU changed. For the command buffer
-// that was asked about: its id may be another's by now.
 static void xr_took_status_id(uint64_t id, uint64_t serial, uint8_t *d, uint64_t len) {
     if (!d || len < 16) return;
     uint64_t status, el; memcpy(&status, d, 8); memcpy(&el, d + 8, 8);
@@ -689,20 +842,17 @@ static void xr_took_status_id(uint64_t id, uint64_t serial, uint8_t *d, uint64_t
         if (!cb->final) {
             cb->status = (uint32_t)status;
             if (status >= 4) cb->final = true;
-            if (el) { free(cb->err); cb->err = malloc(el + 1); memcpy(cb->err, d + 16, el); cb->err[el] = 0; }
+            if (el) { free(cb->err); cb->err = malloc((size_t)el + 1); memcpy(cb->err, d + 16, (size_t)el); cb->err[el] = 0; }
         }
         xr_take_ranges(d + 16 + ((el + 7) & ~7ull), d + len, 0);
     }
     xr_unlock();
 }
-// With the stream held: the renderer is gone, and a committed command buffer that was not known to be done never will be.
 static void xr_lost(struct xh *cb) {
     if (!xr_dead || cb->final || !cb->committed) return;
     cb->final = true; cb->status = 5;
     if (!cb->err) cb->err = strdup("the renderer is gone");
 }
-// The buffers the command buffer's work may have written and the CPU can read: a count and their ids. Whichever answer
-// says it is done brings their changed pages, so that the one who learns of it from a status has them as well.
 static uint8_t *xr_written(uint8_t *m, const struct xh *cb) {
     uint8_t *count = m; uint64_t n = 0; m += 8;
     for (uint32_t i = 0; i < cb->nref && n < 4096; i++)
@@ -726,8 +876,6 @@ bool xm2v_command_buffer_wait_until_completed(Xm2vCommandBuffer *c, uint64_t tim
     xr_lock(); xr_lost(cb); bool ok = cb->status == 4; xr_unlock();
     return ok;
 }
-// What is known of it now, without waiting: a committed one that is not done is asked about, and the answer is what a
-// later call gives (a caller that goes on to wait gets it from the wait; one that polls sees it a call later).
 uint32_t xm2v_command_buffer_status(const Xm2vCommandBuffer *c) {
     struct xh *cb = (struct xh *)c;
     if (!cb) return 5;
@@ -745,7 +893,6 @@ uint32_t xm2v_command_buffer_status(const Xm2vCommandBuffer *c) {
     xr_unlock();
     return st;
 }
-// The status for a caller that must have it (the error's text).
 static void xr_status_now(struct xh *cb) {
     xr_lock();
     xr_lost(cb);
@@ -770,7 +917,6 @@ size_t xm2v_command_buffer_error(const Xm2vCommandBuffer *c, char *out, size_t s
 
 /* ---- encoders ---- */
 
-// An attachment's texture and the texture it resolves into: both the pass's, and both written by it
 static uint8_t *xr_attachment(uint8_t *m, Xm2vCommandBuffer *cb, const Xm2vRenderPassAttachment *a) {
     m = xr_u64(m, XID(a->texture)); m = xr_u64(m, XID(a->resolve_texture));
     xr_ref_texture((struct xh *)cb, (struct xh *)a->texture, true); xr_ref_texture((struct xh *)cb, (struct xh *)a->resolve_texture, true);
@@ -784,14 +930,12 @@ Xm2vRenderEncoder *xm2v_render_encoder_new(Xm2vCommandBuffer *cb, const Xm2vRend
     m = xr_u64(m, nh->id); m = xr_u64(m, XID(cb)); m = xr_bytes(m, d, sizeof *d);
     for (int i = 0; i < 8; i++) m = xr_attachment(m, cb, (uint32_t)i < d->color_attachment_count ? &d->color_attachments[i].at : &none);
     m = xr_attachment(m, cb, &d->depth); m = xr_attachment(m, cb, &d->stencil);
-    // the counts of the samples that passed: a buffer the GPU writes
     m = xr_u64(m, XID(d->visibility_result_buffer));
     if (d->visibility_result_buffer) xr_ref_buffer((struct xh *)cb, (struct xh *)d->visibility_result_buffer, 1);
     xr_end(m);
     xr_unlock();
     return (Xm2vRenderEncoder *)nh;
 }
-// Viewports or scissor rectangles: their count, and the array as it is
 static bool xr_set_array(uint32_t op, void *enc, const void *items, uint64_t count, size_t each) {
     if (!enc || !items) return false;
     xr_lock();
