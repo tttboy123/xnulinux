@@ -47,6 +47,7 @@ static int xs_remote(void) {
 
 /* Remote-only Phase 1 extension forwarders (safe 0/false stubs in local mode) */
 uint64_t xr_xm2v_remote_caps(void);
+uint32_t xr_xm2v_remote_lane(void);
 bool xr_xm2v_remote_surface_publish(Xm2vTexture *tex, uint32_t surface_id, uint32_t plane, uint64_t gpu_gen, uint32_t width, uint32_t height, uint64_t pixel_format);
 Xm2vTexture *xr_xm2v_remote_surface_import(Xm2vDevice *dev, uint32_t surface_id, uint32_t plane, uint64_t expected_gen, const Xm2vTextureDesc *desc);
 bool xr_xm2v_remote_surface_unpublish(uint32_t surface_id, uint32_t plane, uint64_t gpu_gen);
@@ -56,6 +57,7 @@ Xm2vSharedEvent *xr_xm2v_remote_shared_event_import(Xm2vDevice *dev, uint64_t gl
 bool xr_xm2v_remote_shared_event_unexport(uint64_t global_ev_id);
 
 uint64_t xm2v_remote_caps(void) { return xs_remote() == 1 ? xr_xm2v_remote_caps() : 0; }
+uint32_t xm2v_remote_lane(void) { return xs_remote() == 1 ? xr_xm2v_remote_lane() : XM2V_LANE_DESKTOP; }
 bool xm2v_remote_surface_publish(Xm2vTexture *tex, uint32_t sid, uint32_t plane, uint64_t gen, uint32_t w, uint32_t h, uint64_t fmt) {
     return xs_remote() == 1 ? xr_xm2v_remote_surface_publish(tex, sid, plane, gen, w, h, fmt) : false;
 }

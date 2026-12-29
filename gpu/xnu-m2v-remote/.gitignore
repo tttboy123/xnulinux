@@ -26,3 +26,4 @@ t9-quic-hol
 t10-chan-e2e
 t11-quota-hang
 /webrtc-probe
+t12-dual-lane

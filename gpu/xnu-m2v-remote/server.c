@@ -61,6 +61,8 @@ struct sv_client {
     /* Per-client isolated handle table (only touched by this client's serial worker slot) */
     void **obj;
     uint8_t *obj_kind;
+    uint8_t *obj_flags; /* per-object CB flags: CB_FLAG_COMPUTE | CB_FLAG_REJECTED | CB_FLAG_TIMED */
+    uint64_t *obj_aux;  /* for ComputeEncoder: owning cb_id; for CommandBuffer: submit_ns */
     struct sbuf **sbufs;
     struct sarg *sargs;
     size_t nobj;
@@ -83,6 +85,14 @@ struct sv_client {
     pthread_mutex_t wait_mu;
     int inflight_waits;
     bool destroy_on_last_wait;
+
+    /* Layer 2: per-client workload priority & compute QoS tracking */
+    _Atomic bool is_desktop_hi;   /* promoted atomically on present/surface/render ops */
+    pthread_mutex_t qos_mu;
+    uint64_t comp_bucket_us[10];  /* per-client 1s sliding window (10 x 100ms buckets) */
+    uint64_t comp_bucket_tick[10];
+    uint32_t self_throttle_hits;  /* throttle hits attributed strictly to THIS client's own budget overrun */
+    uint64_t last_self_thr_tick;  /* 100ms tick of last self-attributed throttle (expires after 2s) */
 
     /* Per-client FIFO queue for worker thread pool (guarded by pool_mu) */
     struct sv_msg *q_head, *q_tail;
@@ -159,7 +169,14 @@ static pthread_cond_t  pool_cv = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t destroy_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  destroy_cv = PTHREAD_COND_INITIALIZER;
 static int g_pending_destroys = 0;
-static struct sv_client *ready_head = NULL, *ready_tail = NULL;
+#define CB_FLAG_COMPUTE  (1u << 0)
+#define CB_FLAG_REJECTED (1u << 1)
+#define CB_FLAG_TIMED    (1u << 2)
+
+static struct sv_client *ready_hi_head = NULL, *ready_hi_tail = NULL;
+static struct sv_client *ready_lo_head = NULL, *ready_lo_tail = NULL;
+static int g_worker_nthreads = 4;
+static _Atomic int g_compute_throttlers = 0;
 static bool pool_shutdown = false;
 
 static struct sv_client *clients[MAX_CLIENTS];
@@ -311,23 +328,27 @@ static bool sv_grow(struct sv_client *cl, uint64_t id) {
     if (id < cl->nobj) return true;
     size_t n = cl->nobj ? cl->nobj : 512;
     while (n <= id) n *= 2;
-    /* Allocate all 4 arrays transactionally so partial OOM never leaves dangling pointers */
+    /* Allocate all 6 arrays transactionally so partial OOM never leaves dangling pointers */
     void **no = calloc(n, sizeof *no);
     uint8_t *nk = calloc(n, sizeof *nk);
+    uint8_t *nf = calloc(n, sizeof *nf);
+    uint64_t *nx = calloc(n, sizeof *nx);
     struct sbuf **nb = calloc(n, sizeof *nb);
     struct sarg *na = calloc(n, sizeof *na);
-    if (!no || !nk || !nb || !na) {
-        free(no); free(nk); free(nb); free(na);
+    if (!no || !nk || !nf || !nx || !nb || !na) {
+        free(no); free(nk); free(nf); free(nx); free(nb); free(na);
         return false;
     }
     if (cl->nobj) {
         memcpy(no, cl->obj, cl->nobj * sizeof *no);
         memcpy(nk, cl->obj_kind, cl->nobj * sizeof *nk);
+        memcpy(nf, cl->obj_flags, cl->nobj * sizeof *nf);
+        memcpy(nx, cl->obj_aux, cl->nobj * sizeof *nx);
         memcpy(nb, cl->sbufs, cl->nobj * sizeof *nb);
         memcpy(na, cl->sargs, cl->nobj * sizeof *na);
     }
-    free(cl->obj); free(cl->obj_kind); free(cl->sbufs); free(cl->sargs);
-    cl->obj = no; cl->obj_kind = nk; cl->sbufs = nb; cl->sargs = na; cl->nobj = n;
+    free(cl->obj); free(cl->obj_kind); free(cl->obj_flags); free(cl->obj_aux); free(cl->sbufs); free(cl->sargs);
+    cl->obj = no; cl->obj_kind = nk; cl->obj_flags = nf; cl->obj_aux = nx; cl->sbufs = nb; cl->sargs = na; cl->nobj = n;
     return true;
 }
 
@@ -339,6 +360,8 @@ static void sv_set(struct sv_client *cl, uint64_t id, void *p, uint8_t kind) {
     else if (!had && has) atomic_fetch_add(&g_live_objects, 1);
     cl->obj[id] = p;
     cl->obj_kind[id] = p ? kind : K_NONE;
+    cl->obj_flags[id] = 0;
+    cl->obj_aux[id] = 0;
 }
 
 static void sv_set_tex_ref(struct sv_client *cl, uint64_t id, struct sv_tex_ref *r) {
@@ -424,19 +447,55 @@ static void changed_pages(uint64_t id, struct sbuf *b, uint8_t **out, size_t *n,
     }
 }
 
-static void answer_status(struct sv_client *cl, uint64_t req, Xm2vCommandBuffer *cb, uint64_t *ids, struct sbuf **bufs, uint64_t nb, bool waited) {
-    uint64_t head[2 + 32] = { xm2v_command_buffer_status(cb), 0 };
-    if (head[0] == 5) { char *e = (char *)(head + 2); size_t l = xm2v_command_buffer_error(cb, e, 250); head[1] = l < 249 ? l : 249; }
+static void answer_status(struct sv_client *cl, uint64_t req, Xm2vCommandBuffer *cb, uint64_t *ids, struct sbuf **bufs, uint64_t nb, bool waited, bool upgrade_hint) {
+    uint32_t raw_st = xm2v_command_buffer_status(cb);
+    uint64_t head[2 + 32] = { (uint64_t)raw_st, 0 };
+    if (raw_st >= 4 && upgrade_hint && !atomic_load(&cl->is_desktop_hi)) {
+        head[0] |= XM2V_CB_HINT_UPGRADE_COMPUTE;
+    }
+    if (raw_st == 5) { char *e = (char *)(head + 2); size_t l = xm2v_command_buffer_error(cb, e, 250); head[1] = l < 249 ? l : 249; }
     uint8_t *out = NULL; size_t n = 0, cap = 0;
     pthread_mutex_lock(&cl->buf_mu);
     for (uint64_t i = 0; i < nb; i++) {
         /* Only read back changed pages after confirmed completion (status >= 4), never on hang timeout */
-        if (!bufs[i]->released && head[0] >= 4) changed_pages(ids[i], bufs[i], &out, &n, &cap);
+        if (!bufs[i]->released && raw_st >= 4) changed_pages(ids[i], bufs[i], &out, &n, &cap);
         sbuf_unref(bufs[i]);
     }
     pthread_mutex_unlock(&cl->buf_mu);
     answer2(cl, req, head, 16 + ((head[1] + 7) & ~7ull), out, n);
     free(out);
+}
+
+static uint64_t sv_qos_now_tick100ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 10ull + (uint64_t)(ts.tv_nsec / 100000000ll);
+}
+
+static void sv_client_record_compute_us(struct sv_client *cl, uint64_t elapsed_us) {
+    if (!elapsed_us) elapsed_us = 1;
+    uint64_t now = sv_qos_now_tick100ms();
+    int idx = (int)(now % 10u);
+    pthread_mutex_lock(&cl->qos_mu);
+    if (cl->comp_bucket_tick[idx] != now) {
+        cl->comp_bucket_tick[idx] = now;
+        cl->comp_bucket_us[idx] = 0;
+    }
+    cl->comp_bucket_us[idx] += elapsed_us;
+    pthread_mutex_unlock(&cl->qos_mu);
+}
+
+static uint64_t sv_client_compute_window_us(struct sv_client *cl) {
+    uint64_t now = sv_qos_now_tick100ms();
+    uint64_t sum = 0;
+    pthread_mutex_lock(&cl->qos_mu);
+    for (int i = 0; i < 10; i++) {
+        if (cl->comp_bucket_tick[i] <= now && (now - cl->comp_bucket_tick[i]) < 10ull) {
+            sum += cl->comp_bucket_us[i];
+        }
+    }
+    pthread_mutex_unlock(&cl->qos_mu);
+    return sum;
 }
 
 struct wait_job {
@@ -446,6 +505,9 @@ struct wait_job {
     Xm2vCommandBuffer *cb;
     const Xm2vSharedEvent *ev;
     uint64_t value;
+    bool is_compute;
+    bool upgrade_hint;
+    uint64_t submit_ns;
 };
 
 static void sv_client_destroy_final(struct sv_client *cl);
@@ -458,6 +520,9 @@ static void *wait_thread(void *p) {
         uint64_t slice = g_hang_timeout_ms ? g_hang_timeout_ms : 5000;
         uint64_t rem = j->timeout;
         bool unlimited = (j->timeout == 0);
+        struct timespec ts_w0;
+        clock_gettime(CLOCK_MONOTONIC, &ts_w0);
+        uint64_t w0_ns = (uint64_t)ts_w0.tv_sec * 1000000000ull + (uint64_t)ts_w0.tv_nsec;
         uint32_t st = 0;
         for (;;) {
             uint64_t step = (!unlimited && rem < slice) ? rem : slice;
@@ -474,7 +539,18 @@ static void *wait_thread(void *p) {
             }
         }
         if (st == 4) atomic_store(&g_hang_consecutive, 0);
-        answer_status(cl, j->req, j->cb, j->ids, j->bufs, j->nb, st >= 4);
+        if (st >= 4 && j->is_compute && j->submit_ns > 0) {
+            struct timespec ts_now;
+            clock_gettime(CLOCK_MONOTONIC, &ts_now);
+            uint64_t now_ns = (uint64_t)ts_now.tv_sec * 1000000000ull + (uint64_t)ts_now.tv_nsec;
+            uint64_t since_sub_us = (now_ns > j->submit_ns) ? ((now_ns - j->submit_ns) / 1000ull) : 1ull;
+            uint64_t wait_us = (now_ns > w0_ns) ? ((now_ns - w0_ns) / 1000ull) : 1ull;
+            uint64_t cap_us = wait_us + 2000ull;
+            uint64_t dur_us = since_sub_us < cap_us ? since_sub_us : cap_us;
+            compute_qos_record_exec(dur_us);
+            sv_client_record_compute_us(cl, dur_us);
+        }
+        answer_status(cl, j->req, j->cb, j->ids, j->bufs, j->nb, st >= 4, j->upgrade_hint);
     } else {
         sv_answer_u64(cl, j->req, xm2v_shared_event_wait_until(j->ev, j->value, j->timeout));
     }
@@ -602,10 +678,11 @@ static void sv_client_destroy_final(struct sv_client *cl) {
         sv_clear(cl, i);
     }
 
-    free(cl->obj); free(cl->obj_kind); free(cl->sbufs); free(cl->sargs);
+    free(cl->obj); free(cl->obj_kind); free(cl->obj_flags); free(cl->obj_aux); free(cl->sbufs); free(cl->sargs);
     free(cl->gb_px); free(cl->gb_out); free(cl->reasm_buf);
     pthread_mutex_destroy(&cl->buf_mu);
     pthread_mutex_destroy(&cl->wait_mu);
+    pthread_mutex_destroy(&cl->qos_mu);
     free(cl);
     atomic_fetch_sub(&g_active_clients, 1);
 }
@@ -779,6 +856,7 @@ static void dispatch_msg(struct sv_client *cl, const struct xr_hdr *hp, uint8_t 
 
     /* ---- Phase 1: Remote VRAM IOSurface Sharing, Present, Cross-Client SharedEvents ---- */
     case OP_SURFACE_PUBLISH: {
+        atomic_store(&cl->is_desktop_hi, true);
         uint64_t sid = sv_u64(&P, &m), plane = sv_u64(&P, &m), tid = sv_u64(&P, &m), gen = sv_u64(&P, &m);
         uint64_t w = sv_u64(&P, &m), hh = sv_u64(&P, &m), fmt = sv_u64(&P, &m);
         struct sv_tex_ref *r = sv_tex_ref_get(cl, tid);
@@ -809,6 +887,7 @@ static void dispatch_msg(struct sv_client *cl, const struct xr_hdr *hp, uint8_t 
         break;
     }
     case OP_SURFACE_PRESENT: {
+        atomic_store(&cl->is_desktop_hi, true);
         uint64_t tid = sv_u64(&P, &m), sid = sv_u64(&P, &m), w = sv_u64(&P, &m), hh = sv_u64(&P, &m);
         (void)sv_u64(&P, &m); /* fmt */
         uint64_t seq = sv_u64(&P, &m), pts = sv_u64(&P, &m);
@@ -948,26 +1027,193 @@ static void dispatch_msg(struct sv_client *cl, const struct xr_hdr *hp, uint8_t 
 
     case OP_xm2v_command_buffer_new: { uint64_t nid = sv_u64(&P, &m); void *q = sv_obj(cl, sv_u64(&P, &m)); void *o = q && !P.bad ? xm2v_command_buffer_new(q) : NULL; sv_set(cl, nid, o, K_Xm2vCommandBuffer); if (!o) sv_fail(cl, h.op); break; }
     case OP_xm2v_command_buffer_release: { uint64_t id = sv_u64(&P, &m); void *o = sv_obj(cl, id); if (o) xm2v_command_buffer_release(o); sv_clear(cl, id); break; }
-    case OP_xm2v_command_buffer_commit: { void *o = sv_obj(cl, sv_u64(&P, &m)); if (!o) sv_null(cl, h.op, 0); else if (!xm2v_command_buffer_commit(o)) sv_fail(cl, h.op); break; }
+    case OP_xm2v_compute_encoder_new: {
+        uint64_t nid = sv_u64(&P, &m), cbid = sv_u64(&P, &m);
+        Xm2vCommandBuffer *cb = sv_obj(cl, cbid);
+        Xm2vComputeEncoder *o = cb && !P.bad ? xm2v_compute_encoder_new(cb) : NULL;
+        sv_set(cl, nid, o, K_Xm2vComputeEncoder);
+        if (o && nid < cl->nobj) cl->obj_aux[nid] = cbid;
+        if (!o) sv_fail(cl, h.op);
+        break;
+    }
+    case OP_xm2v_compute_encoder_dispatch_threadgroups: {
+        uint64_t i0 = sv_u64(&P, &m); Xm2vComputeEncoder *a0 = sv_obj(cl, i0); if (!a0) { sv_null(cl, h.op, 0); break; }
+        uint64_t gx = sv_u64(&P, &m), gy = sv_u64(&P, &m), gz = sv_u64(&P, &m);
+        uint64_t tx = sv_u64(&P, &m), ty = sv_u64(&P, &m), tz = sv_u64(&P, &m);
+        if (P.bad) { sv_short(cl, h.op); break; }
+        uint64_t cbid = i0 < cl->nobj ? cl->obj_aux[i0] : 0;
+        uint64_t tmp_g = 0, total_g = 0;
+        bool ovf = __builtin_mul_overflow(gx, gy, &tmp_g) || __builtin_mul_overflow(tmp_g, gz, &total_g);
+        if (ovf || !compute_qos_check_dispatch(ovf ? UINT64_MAX : total_g)) {
+            if (cbid < cl->nobj && cl->obj_kind[cbid] == K_Xm2vCommandBuffer)
+                cl->obj_flags[cbid] |= CB_FLAG_REJECTED | CB_FLAG_COMPUTE;
+            snprintf(cl->last_err, sizeof cl->last_err,
+                     "desktop GPU compute dispatch limit exceeded (groups=%llu); rerun with gpu-run for dedicated compute GPU",
+                     (unsigned long long)(ovf ? UINT64_MAX : total_g));
+            atomic_fetch_add(&st_fail, 1);
+            break;
+        }
+        if (cbid < cl->nobj && cl->obj_kind[cbid] == K_Xm2vCommandBuffer)
+            cl->obj_flags[cbid] |= CB_FLAG_COMPUTE;
+        if (!xm2v_compute_encoder_dispatch_threadgroups(a0, gx, gy, gz, tx, ty, tz)) sv_fail(cl, h.op);
+        break;
+    }
+    case OP_xm2v_compute_encoder_dispatch_threads: {
+        uint64_t i0 = sv_u64(&P, &m); Xm2vComputeEncoder *a0 = sv_obj(cl, i0); if (!a0) { sv_null(cl, h.op, 0); break; }
+        uint64_t gx = sv_u64(&P, &m), gy = sv_u64(&P, &m), gz = sv_u64(&P, &m);
+        uint64_t tx = sv_u64(&P, &m), ty = sv_u64(&P, &m), tz = sv_u64(&P, &m);
+        if (P.bad) { sv_short(cl, h.op); break; }
+        uint64_t cbid = i0 < cl->nobj ? cl->obj_aux[i0] : 0;
+        /* Overflow-safe ceiling division: ceil(g / t) = g ? 1 + (g - 1) / t : 0 */
+        uint64_t ng_x = tx ? (gx ? 1ull + (gx - 1ull) / tx : 0ull) : gx;
+        uint64_t ng_y = ty ? (gy ? 1ull + (gy - 1ull) / ty : 0ull) : gy;
+        uint64_t ng_z = tz ? (gz ? 1ull + (gz - 1ull) / tz : 0ull) : gz;
+        uint64_t tmp_g = 0, total_g = 0;
+        bool ovf = __builtin_mul_overflow(ng_x, ng_y, &tmp_g) || __builtin_mul_overflow(tmp_g, ng_z, &total_g);
+        if (ovf || !compute_qos_check_dispatch(ovf ? UINT64_MAX : total_g)) {
+            if (cbid < cl->nobj && cl->obj_kind[cbid] == K_Xm2vCommandBuffer)
+                cl->obj_flags[cbid] |= CB_FLAG_REJECTED | CB_FLAG_COMPUTE;
+            snprintf(cl->last_err, sizeof cl->last_err,
+                     "desktop GPU compute dispatch limit exceeded (groups=%llu); rerun with gpu-run for dedicated compute GPU",
+                     (unsigned long long)(ovf ? UINT64_MAX : total_g));
+            atomic_fetch_add(&st_fail, 1);
+            break;
+        }
+        if (cbid < cl->nobj && cl->obj_kind[cbid] == K_Xm2vCommandBuffer)
+            cl->obj_flags[cbid] |= CB_FLAG_COMPUTE;
+        if (!xm2v_compute_encoder_dispatch_threads(a0, gx, gy, gz, tx, ty, tz)) sv_fail(cl, h.op);
+        break;
+    }
+    case OP_xm2v_compute_encoder_dispatch_threadgroups_indirect: {
+        uint64_t i0 = sv_u64(&P, &m); Xm2vComputeEncoder *a0 = sv_obj(cl, i0); if (!a0) { sv_null(cl, h.op, 0); break; }
+        uint64_t i1 = sv_u64(&P, &m); Xm2vBuffer *a1 = sv_obj(cl, i1); if (!a1) { sv_null(cl, h.op, 1); break; }
+        uint64_t off = sv_u64(&P, &m), tx = sv_u64(&P, &m), ty = sv_u64(&P, &m), tz = sv_u64(&P, &m);
+        if (P.bad) { sv_short(cl, h.op); break; }
+        uint64_t cbid = i0 < cl->nobj ? cl->obj_aux[i0] : 0;
+        uint64_t total_g = 1;
+        bool ovf = false;
+        struct sbuf *sb = i1 < cl->nobj ? cl->sbufs[i1] : NULL;
+        if (sb && sb->mem && off <= sb->len && sb->len - off >= 12) {
+            uint32_t dims[3];
+            memcpy(dims, sb->mem + off, sizeof dims);
+            uint64_t tmp_g = 0;
+            ovf = __builtin_mul_overflow((uint64_t)dims[0], (uint64_t)dims[1], &tmp_g) ||
+                  __builtin_mul_overflow(tmp_g, (uint64_t)dims[2], &total_g);
+        }
+        if (ovf || !compute_qos_check_dispatch(ovf ? UINT64_MAX : total_g)) {
+            if (cbid < cl->nobj && cl->obj_kind[cbid] == K_Xm2vCommandBuffer)
+                cl->obj_flags[cbid] |= CB_FLAG_REJECTED | CB_FLAG_COMPUTE;
+            snprintf(cl->last_err, sizeof cl->last_err,
+                     "desktop GPU indirect compute dispatch limit exceeded (groups=%llu); rerun with gpu-run for dedicated compute GPU",
+                     (unsigned long long)(ovf ? UINT64_MAX : total_g));
+            atomic_fetch_add(&st_fail, 1);
+            break;
+        }
+        if (cbid < cl->nobj && cl->obj_kind[cbid] == K_Xm2vCommandBuffer)
+            cl->obj_flags[cbid] |= CB_FLAG_COMPUTE;
+        if (!xm2v_compute_encoder_dispatch_threadgroups_indirect(a0, a1, off, tx, ty, tz)) sv_fail(cl, h.op);
+        break;
+    }
+    case OP_xm2v_command_buffer_commit: {
+        uint64_t cbid = sv_u64(&P, &m);
+        void *o = sv_obj(cl, cbid);
+        if (!o) { sv_null(cl, h.op, 0); break; }
+        uint8_t flags = cbid < cl->nobj ? cl->obj_flags[cbid] : 0;
+        if (flags & CB_FLAG_REJECTED) {
+            /* Keep CB_FLAG_REJECTED sticky until command_buffer_release so both
+             * status() and wait_until_completed() reliably observe error + upgrade hint. */
+            break;
+        }
+        if (flags & CB_FLAG_COMPUTE) {
+            uint32_t backoff_ms = compute_qos_before_submit();
+            if (backoff_ms > 0) {
+                /* Attribute throttle to this client ONLY if THIS client alone exceeded the
+                 * configured 1s compute budget (100% independent of other clients' load), and
+                 * expire stale hit counts after a 2s quiet gap. */
+                uint64_t budget_us = compute_qos_budget_us();
+                uint64_t self_us = sv_client_compute_window_us(cl);
+                if (budget_us > 0 && self_us >= budget_us) {
+                    uint64_t now_t = sv_qos_now_tick100ms();
+                    if (cl->last_self_thr_tick && now_t > cl->last_self_thr_tick + 20ull) {
+                        cl->self_throttle_hits = 0;
+                    }
+                    cl->last_self_thr_tick = now_t;
+                    cl->self_throttle_hits++;
+                }
+                /* Never block all worker threads sleeping on compute backoff: reserve at least
+                 * one thread to keep servicing ready_hi desktop clients. */
+                int max_sleepers = g_worker_nthreads > 1 ? g_worker_nthreads - 1 : 1;
+                int prev = atomic_fetch_add(&g_compute_throttlers, 1);
+                if (prev < max_sleepers) {
+                    usleep((useconds_t)backoff_ms * 1000u);
+                } else {
+                    usleep(1000u);
+                }
+                atomic_fetch_sub(&g_compute_throttlers, 1);
+            }
+            struct timespec ts_sub;
+            clock_gettime(CLOCK_MONOTONIC, &ts_sub);
+            if (cbid < cl->nobj)
+                cl->obj_aux[cbid] = (uint64_t)ts_sub.tv_sec * 1000000000ull + (uint64_t)ts_sub.tv_nsec;
+        }
+        if (!xm2v_command_buffer_commit(o)) sv_fail(cl, h.op);
+        break;
+    }
     case OP_xm2v_command_buffer_status: {
-        void *o = sv_obj(cl, sv_u64(&P, &m)); uint64_t n = sv_count(&P, &m, 8), nb = 0;
+        uint64_t cbid = sv_u64(&P, &m);
+        void *o = sv_obj(cl, cbid); uint64_t n = sv_count(&P, &m, 8), nb = 0;
         if (!o || P.bad) { uint64_t r[2] = { 5, 0 }; sv_answer(cl, h.req, r, 16); break; }
+        uint8_t flags = cbid < cl->nobj ? cl->obj_flags[cbid] : 0;
+        if (flags & CB_FLAG_REJECTED) {
+            uint64_t st_val = 5ull | (!atomic_load(&cl->is_desktop_hi) ? XM2V_CB_HINT_UPGRADE_COMPUTE : 0ull);
+            uint64_t r[2] = { st_val, 0 };
+            sv_answer(cl, h.req, r, 16);
+            break;
+        }
         uint64_t *ids = malloc(((size_t)n + 1) * 8); struct sbuf **bufs = malloc(((size_t)n + 1) * sizeof *bufs);
         pthread_mutex_lock(&cl->buf_mu);
         for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&P, &m); struct sbuf *b = id < cl->nobj ? cl->sbufs[id] : NULL; if (b && b->mem) { b->refs++; ids[nb] = id; bufs[nb++] = b; } }
         pthread_mutex_unlock(&cl->buf_mu);
-        answer_status(cl, h.req, o, ids, bufs, nb, false);
+        bool is_comp = (flags & CB_FLAG_COMPUTE) != 0;
+        if (is_comp && !(flags & CB_FLAG_TIMED) && xm2v_command_buffer_status(o) >= 4) {
+            cl->obj_flags[cbid] |= CB_FLAG_TIMED;
+            uint64_t sub_ns = cl->obj_aux[cbid];
+            if (sub_ns > 0) {
+                struct timespec ts_now;
+                clock_gettime(CLOCK_MONOTONIC, &ts_now);
+                uint64_t now_ns = (uint64_t)ts_now.tv_sec * 1000000000ull + (uint64_t)ts_now.tv_nsec;
+                uint64_t elapsed_us = (now_ns > sub_ns) ? ((now_ns - sub_ns) / 1000ull) : 1ull;
+                if (elapsed_us > 2000ull) elapsed_us = 2000ull; /* align idle polling cap with wait_thread 2ms margin */
+                compute_qos_record_exec(elapsed_us);
+                sv_client_record_compute_us(cl, elapsed_us);
+            }
+        }
+        bool hint = is_comp && !atomic_load(&cl->is_desktop_hi) && cl->self_throttle_hits >= 2;
+        answer_status(cl, h.req, o, ids, bufs, nb, false, hint);
         free(ids); free(bufs);
         break;
     }
     case OP_xm2v_command_buffer_wait_until_completed: {
+        uint64_t cbid = sv_u64(&P, &m);
+        uint8_t flags = cbid < cl->nobj ? cl->obj_flags[cbid] : 0;
+        if (flags & CB_FLAG_REJECTED) {
+            uint64_t st_val = 5ull | (!atomic_load(&cl->is_desktop_hi) ? XM2V_CB_HINT_UPGRADE_COMPUTE : 0ull);
+            uint64_t r[2] = { st_val, 0 };
+            sv_answer(cl, h.req, r, 16);
+            break;
+        }
         struct wait_job *j = calloc(1, sizeof *j);
-        j->req = h.req; j->cb = sv_obj(cl, sv_u64(&P, &m)); j->timeout = sv_u64(&P, &m); uint64_t n = sv_count(&P, &m, 8);
+        j->req = h.req; j->cb = sv_obj(cl, cbid); j->timeout = sv_u64(&P, &m); uint64_t n = sv_count(&P, &m, 8);
         if (!j->cb || P.bad) { uint64_t r[2] = { 5, 0 }; sv_answer(cl, h.req, r, 16); free(j); break; }
         j->ids = malloc(((size_t)n + 1) * 8); j->bufs = malloc(((size_t)n + 1) * sizeof *j->bufs);
         pthread_mutex_lock(&cl->buf_mu);
         for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&P, &m); struct sbuf *s = id < cl->nobj ? cl->sbufs[id] : NULL; if (s && s->mem) { s->refs++; j->ids[j->nb] = id; j->bufs[j->nb++] = s; } }
         pthread_mutex_unlock(&cl->buf_mu);
+        bool is_comp = (flags & CB_FLAG_COMPUTE) != 0;
+        j->is_compute = is_comp && !(flags & CB_FLAG_TIMED);
+        j->upgrade_hint = is_comp && !atomic_load(&cl->is_desktop_hi) && cl->self_throttle_hits >= 2;
+        j->submit_ns = (cbid < cl->nobj) ? cl->obj_aux[cbid] : 0;
+        if (j->is_compute && cbid < cl->nobj) cl->obj_flags[cbid] |= CB_FLAG_TIMED;
         start_wait(cl, j);
         break;
     }
@@ -988,6 +1234,7 @@ static void dispatch_msg(struct sv_client *cl, const struct xr_hdr *hp, uint8_t 
     }
 
     case OP_xm2v_render_encoder_new: {
+        atomic_store(&cl->is_desktop_hi, true);
         uint64_t nid = sv_u64(&P, &m); void *cb = sv_obj(cl, sv_u64(&P, &m));
         Xm2vRenderPassDesc *d = sv_blob(&P, &m, sizeof *d);
         if (P.bad) { sv_short(cl, h.op); sv_clear(cl, nid); break; }
@@ -1177,6 +1424,9 @@ static void handle_ctrl_ex(int mgmt_fd, const uint8_t *buf, size_t len) {
         vram_quota_get_stats(&st.vram_used_bytes, &st.vram_quota_bytes, &st.vram_peak_bytes, &st.vram_quota_rejects);
         st.hang_trips = atomic_load(&g_hang_trips);
         st.circuit_tripped = atomic_load(&g_circuit_tripped) ? 1u : 0u;
+        compute_qos_get_stats(&st.compute_dispatches, &st.compute_time_us_total,
+                              &st.compute_time_us_window, &st.compute_throttle_events,
+                              &st.compute_dispatch_rejects, &st.compute_upgrade_hint);
         ans.len = sizeof st;
         reply_ctrl(mgmt_fd, &ans, &st, sizeof st, NULL, 0);
         return;
@@ -1246,6 +1496,17 @@ static void stop_mgmt_sock(void) {
 
 /* ---- Per-client FIFO ordered worker pool ---- */
 
+static void enqueue_ready_locked(struct sv_client *cl) {
+    cl->ready_next = NULL;
+    if (atomic_load(&cl->is_desktop_hi)) {
+        if (ready_hi_tail) ready_hi_tail->ready_next = cl; else ready_hi_head = cl;
+        ready_hi_tail = cl;
+    } else {
+        if (ready_lo_tail) ready_lo_tail->ready_next = cl; else ready_lo_head = cl;
+        ready_lo_tail = cl;
+    }
+}
+
 static void enqueue_client_msg(struct sv_client *cl, struct sv_msg *msg) {
     pthread_mutex_lock(&pool_mu);
     msg->next = NULL;
@@ -1253,9 +1514,7 @@ static void enqueue_client_msg(struct sv_client *cl, struct sv_msg *msg) {
     cl->q_tail = msg;
     if (!cl->in_pool) {
         cl->in_pool = true;
-        cl->ready_next = NULL;
-        if (ready_tail) ready_tail->ready_next = cl; else ready_head = cl;
-        ready_tail = cl;
+        enqueue_ready_locked(cl);
         pthread_cond_signal(&pool_cv);
     }
     pthread_mutex_unlock(&pool_mu);
@@ -1265,14 +1524,21 @@ static void *worker_pool_thread(void *unused) {
     (void)unused;
     for (;;) {
         pthread_mutex_lock(&pool_mu);
-        while (!ready_head && !pool_shutdown) pthread_cond_wait(&pool_cv, &pool_mu);
-        if (!ready_head && pool_shutdown) {
+        while (!ready_hi_head && !ready_lo_head && !pool_shutdown) pthread_cond_wait(&pool_cv, &pool_mu);
+        if (!ready_hi_head && !ready_lo_head && pool_shutdown) {
             pthread_mutex_unlock(&pool_mu);
             return NULL;
         }
-        struct sv_client *cl = ready_head;
-        ready_head = cl->ready_next;
-        if (!ready_head) ready_tail = NULL;
+        struct sv_client *cl;
+        if (ready_hi_head) {
+            cl = ready_hi_head;
+            ready_hi_head = cl->ready_next;
+            if (!ready_hi_head) ready_hi_tail = NULL;
+        } else {
+            cl = ready_lo_head;
+            ready_lo_head = cl->ready_next;
+            if (!ready_lo_head) ready_lo_tail = NULL;
+        }
         cl->ready_next = NULL;
 
         for (;;) {
@@ -1307,6 +1573,11 @@ static void *worker_pool_thread(void *unused) {
             free(m->payload);
             free(m);
             pthread_mutex_lock(&pool_mu);
+            /* Yield low-priority compute client between messages if a desktop client is waiting */
+            if (!atomic_load(&cl->is_desktop_hi) && ready_hi_head && cl->q_head) {
+                enqueue_ready_locked(cl);
+                break;
+            }
         }
         pthread_mutex_unlock(&pool_mu);
     }
@@ -1365,6 +1636,7 @@ static struct sv_client *client_open(uint32_t cid) {
     cl->instance_id = atomic_fetch_add(&g_next_client_instance, 1) + 1;
     pthread_mutex_init(&cl->buf_mu, NULL);
     pthread_mutex_init(&cl->wait_mu, NULL);
+    pthread_mutex_init(&cl->qos_mu, NULL);
     clients[cid] = cl;
     atomic_fetch_add(&g_active_clients, 1);
     atomic_fetch_add(&g_total_clients_opened, 1);
@@ -1429,6 +1701,7 @@ static void serve_sandbox(const struct xr_hello *pre_hello) {
     int nthreads = 4;
     const char *env_t = getenv("XM2V_WORKER_THREADS");
     if (env_t && atoi(env_t) >= 1 && atoi(env_t) <= 32) nthreads = atoi(env_t);
+    g_worker_nthreads = nthreads;
     pthread_t *pool = calloc((size_t)nthreads, sizeof *pool);
     pool_shutdown = false;
     for (int i = 0; i < nthreads; i++) pthread_create(&pool[i], NULL, worker_pool_thread, NULL);
@@ -1529,12 +1802,16 @@ int main(int argc, char **argv) {
     loader = argv[2]; icd = argv[3];
     bool single = false, allow_any_cn = false;
     uint64_t vram_quota_mb = 0;
+    uint64_t compute_budget_ms = 0;
+    uint64_t max_compute_groups = 0;
     const char *tls_ca = NULL, *tls_cert = NULL, *tls_key = NULL;
     for (int i = 4; i < argc; i++) {
         if (strcmp(argv[i], "--single") == 0) single = true;
         else if (strcmp(argv[i], "--allow-any-cn") == 0) allow_any_cn = true;
         else if (strcmp(argv[i], "--enable-test-hooks") == 0) g_enable_test_hooks = true;
         else if (strcmp(argv[i], "--vram-quota-mb") == 0 && i + 1 < argc) vram_quota_mb = strtoull(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--compute-budget-ms") == 0 && i + 1 < argc) compute_budget_ms = strtoull(argv[++i], NULL, 0);
+        else if (strcmp(argv[i], "--max-compute-groups") == 0 && i + 1 < argc) max_compute_groups = strtoull(argv[++i], NULL, 0);
         else if (strcmp(argv[i], "--hang-timeout-ms") == 0 && i + 1 < argc) g_hang_timeout_ms = strtoull(argv[++i], NULL, 0);
         else if (strcmp(argv[i], "--hang-threshold") == 0 && i + 1 < argc) g_hang_threshold = (uint32_t)strtoul(argv[++i], NULL, 0);
         else if (strcmp(argv[i], "--mgmt-sock") == 0 && i + 1 < argc) g_mgmt_sock_path = argv[++i];
@@ -1546,6 +1823,7 @@ int main(int argc, char **argv) {
         else cache = argv[i];
     }
     vram_quota_init(vram_quota_mb << 20);
+    compute_qos_init(compute_budget_ms, max_compute_groups);
     stats_on = getenv("XM2V_STATS") != NULL;
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);

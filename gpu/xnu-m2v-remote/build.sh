@@ -45,6 +45,7 @@ tests)
   if [ -f t8_nvenc_e2e.c ]; then gcc $W t8_nvenc_e2e.c -lpthread -ldl -o t8-nvenc-e2e; fi
   if [ -f t9_quic_hol.c ]; then gcc $W t9_quic_hol.c -lpthread -ldl -o t9-quic-hol; fi
   if [ -f t10_chan_e2e.c ]; then gcc $W t10_chan_e2e.c -L. -lxnu_m2v_remote -lm -Wl,-rpath,'$ORIGIN' -o t10-chan-e2e; fi
-  if [ -f t11_quota_hang.c ]; then gcc $W t11_quota_hang.c -lpthread -ldl -o t11-quota-hang; fi ;;
+  if [ -f t11_quota_hang.c ]; then gcc $W t11_quota_hang.c -lpthread -ldl -o t11-quota-hang; fi
+  if [ -f t12_dual_lane.c ]; then gcc $W t12_dual_lane.c -L. -lxnu_m2v_remote -lm -Wl,-rpath,'$ORIGIN' -o t12-dual-lane; fi ;;
 *) echo "usage: $0 quic|poold|server|server-asan|client|relay|guestd|tests" >&2; exit 2 ;;
 esac

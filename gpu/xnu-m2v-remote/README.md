@@ -150,3 +150,20 @@ Running the identical macOS desktop image (WindowServer, Finder, Dock, Safari, C
 - `(cd quic && go test -v -race -count=10 ./...)`: mTLS rejection, Stream 0 isolation, chunked multi-stream reassembly.
 - `(cd pool && XM2V_TEST_WORKER_BIN=... XM2V_TEST_ICD=... go test -v -race ./...)`: multi-GPU scheduling, live QUIC
   render + concurrent `/stats` + transactional `/quota` + exit-`86` auto-heal + Prometheus `/metrics`.
+
+## Dual-Lane Desktop/Compute Split, Layer-2 QoS & `1 + 4` Routing
+
+To isolate heavy compute workloads from high-density 60fps desktop sandboxes without splitting CPU hosts:
+
+- **Lane 0 (Desktop, Card A)**: Default lane for `WindowServer`, GUI apps, and lightweight scripts (`remote_iosurface=1`). Protected by Layer-2 same-card guardrails (`--compute-budget-ms`, `--max-compute-groups`, `ready_hi`/`ready_lo` worker queues, per-client 1s compute attribution).
+- **Lane 1 (Compute, Card B)**: Lazy-attached dedicated physical compute GPU over QUIC/mTLS (`--compute-poold`, `--compute-pool compute`, `--compute-idle-sec`). Cross-card `IOSurface` zero-copy is disabled (`remote_iosurface=0`) so windowed apps fall back cleanly to shared-memory sync without black screens, while pure compute buffers stay 100% in Card B VRAM.
+- **`1 + 4` Zero-Guesswork Routing**:
+  1. **Default**: All unprefixed commands stay on Desktop Card A (0 unnecessary Card B wakeups).
+  2. **Rule 1 (`gpu-run <cmd>` / `XM2V_GPU_LANE=compute`)**: Explicit primary path; fails honestly if the compute lane is unavailable (never silently falls back to Card A).
+  3. **Rule 4 (Guardrail Self-Learning)**: Only when a workload hits Card A's Layer-2 dispatch cap or exceeds 100% of its own per-client 1s compute budget twice within 2s does the client persist its identity (with GUI compositor deny-list and script-scoped interpreter keys, fail-closed on inline `-c` or `chdir`).
+
+### Dual-Physical NVIDIA A10 Benchmark (Card A host ↔ Card B host over VPC QUIC/mTLS)
+- **Zero-wakeup default**: Unprefixed lightweight `python3` stays on Card A (`1.90 ms/round`); Card B stays `0 procs / 0 MiB / 0 attaches`.
+- **10× 1M-element concurrent burst + 2 desktop clients**: `10/10 PASS` (300 dispatches = 314.5M elements, 20,118 mux frames, `Peak Concurrent Active=10`, `1` lazy attach, `0` live-object leaks); Card B `nvidia-smi` traced **`0 MiB → 607 MiB (11% GPU) → 0 MiB / 0 procs`** on idle auto-release.
+- **`1 + 4` auto-upgrade**: 250-round heavy compute dropped from **`8,071.5 ms` (`32.29 ms/round`, Card A throttled)** to **`401.2 ms` (`1.60 ms/round`, Card B unthrottled — 20.1× faster)** with zero false learning on concurrent light clients or `WindowServer`.
+- **Additional dual-lane tests**: `./t12_dual_lane_e2e.sh`, `./t13_full_story_demo.sh`, `./t14_10tasks_concurrent.sh`, `./t15_auto_lane_e2e.sh` (verified on both normal and `xm2v-server-asan` ASan/UBSan builds).

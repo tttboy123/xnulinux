@@ -22,4 +22,14 @@ uint64_t vram_estimate_texture_bytes(const Xm2vTextureDesc *d);
 
 void vram_quota_get_stats(uint64_t *used, uint64_t *quota, uint64_t *peak, uint64_t *rejects);
 
+/* Layer 2: Same-card compute QoS guardrail (dispatch group cap + 1s sliding GPU-time budget) */
+void compute_qos_init(uint64_t budget_ms_per_sec, uint64_t max_dispatch_groups);
+bool compute_qos_check_dispatch(uint64_t total_groups);
+uint64_t compute_qos_budget_us(void);
+uint32_t compute_qos_before_submit(void);
+void compute_qos_record_exec(uint64_t elapsed_us);
+void compute_qos_get_stats(uint64_t *dispatches, uint64_t *time_us_total,
+                           uint64_t *time_us_window, uint64_t *throttle_events,
+                           uint64_t *dispatch_rejects, uint32_t *upgrade_hint);
+
 #endif /* XM2V_QUOTA_H */

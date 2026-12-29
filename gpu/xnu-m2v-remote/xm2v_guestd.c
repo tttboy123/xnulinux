@@ -34,6 +34,7 @@ struct byteq {
 
 struct gclient {
     int fd;
+    uint8_t lane;
     struct byteq tx;
 };
 
@@ -143,8 +144,8 @@ static int open_channel_wait(const char *path, int max_wait_ms) {
     }
 }
 
-static bool queue_mux(struct byteq *tx, uint32_t cid, uint32_t mtype, const void *data, size_t n) {
-    struct xm2v_mux_hdr mh = { .client_id = cid, .type_flags = mtype, .len = n };
+static bool queue_mux(struct byteq *tx, uint32_t cid, uint32_t mtype, uint8_t lane, const void *data, size_t n) {
+    struct xm2v_mux_hdr mh = { .client_id = cid, .type_flags = XM2V_MUX_MAKE_TF(mtype, lane), .len = n };
     if (!bq_append(tx, &mh, sizeof mh, 128u << 20)) return false;
     if (n && !bq_append(tx, data, n, 128u << 20)) return false;
     return true;
@@ -153,11 +154,13 @@ static bool queue_mux(struct byteq *tx, uint32_t cid, uint32_t mtype, const void
 int main(int argc, char **argv) {
     const char *chan_path = "/dev/xnuchan1";
     const char *sock_path = "/tmp/xm2v-guest.sock";
+    const char *compute_sock_path = NULL;
     bool verbose = false;
     int pos = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--chan") == 0 && i + 1 < argc) chan_path = argv[++i];
         else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) sock_path = argv[++i];
+        else if (strcmp(argv[i], "--compute-sock") == 0 && i + 1 < argc) compute_sock_path = argv[++i];
         else if (strcmp(argv[i], "-v") == 0) verbose = true;
         else if (argv[i][0] != '-') {
             if (pos == 0) chan_path = argv[i];
@@ -178,14 +181,25 @@ int main(int argc, char **argv) {
     if (chan_fd < 0) { perror(chan_path); return 1; }
     int ls_fd = open_listen_sock(sock_path);
     if (ls_fd < 0) { perror(sock_path); close(chan_fd); return 1; }
-    if (chan_fd >= FD_SETSIZE || ls_fd >= FD_SETSIZE) {
+    int comp_ls_fd = -1;
+    if (compute_sock_path && compute_sock_path[0]) {
+        comp_ls_fd = open_listen_sock(compute_sock_path);
+        if (comp_ls_fd < 0) {
+            perror(compute_sock_path);
+            close(ls_fd); unlink(sock_path); close(chan_fd);
+            return 1;
+        }
+    }
+    if (chan_fd >= FD_SETSIZE || ls_fd >= FD_SETSIZE || (comp_ls_fd >= 0 && comp_ls_fd >= FD_SETSIZE)) {
         fprintf(stderr, "xm2v-guestd: fd >= FD_SETSIZE\n");
+        if (comp_ls_fd >= 0) { close(comp_ls_fd); unlink(compute_sock_path); }
         close(ls_fd); unlink(sock_path); close(chan_fd);
         return 1;
     }
 
     struct gclient cl[MAX_CLIENTS];
-    for (int i = 0; i < MAX_CLIENTS; i++) { cl[i].fd = -1; memset(&cl[i].tx, 0, sizeof cl[i].tx); }
+    for (int i = 0; i < MAX_CLIENTS; i++) { cl[i].fd = -1; cl[i].lane = XM2V_LANE_DESKTOP; memset(&cl[i].tx, 0, sizeof cl[i].tx); }
+    int next_slot_hint = 1;
 
     struct byteq chan_tx = { 0 };
     uint8_t hdr_buf[sizeof(struct xm2v_mux_hdr)];
@@ -196,7 +210,9 @@ int main(int argc, char **argv) {
     size_t rx_have = 0, rx_cap = 0;
     uint8_t io_tmp[65536];
 
-    fprintf(stderr, "xm2v-guestd: ready chan=%s sock=%s (event-driven select)\n", chan_path, sock_path); fflush(stderr);
+    fprintf(stderr, "xm2v-guestd: ready chan=%s sock=%s compute_sock=%s (event-driven select)\n",
+            chan_path, sock_path, compute_sock_path ? compute_sock_path : "(disabled)");
+    fflush(stderr);
 
     while (!g_stop) {
         if (g_dump_stats) {
@@ -209,9 +225,11 @@ int main(int argc, char **argv) {
         FD_ZERO(&rfds);
         FD_ZERO(&wfds);
         int maxfd = chan_fd > ls_fd ? chan_fd : ls_fd;
+        if (comp_ls_fd > maxfd) maxfd = comp_ls_fd;
         FD_SET(chan_fd, &rfds);
         if (chan_tx.tail > chan_tx.head) FD_SET(chan_fd, &wfds);
         if (ls_fd < FD_SETSIZE) FD_SET(ls_fd, &rfds);
+        if (comp_ls_fd >= 0 && comp_ls_fd < FD_SETSIZE) FD_SET(comp_ls_fd, &rfds);
 
         bool backpressure = (chan_tx.tail - chan_tx.head) > CHAN_TX_HI;
         for (int i = 1; i < MAX_CLIENTS; i++) {
@@ -229,10 +247,14 @@ int main(int argc, char **argv) {
         }
         g_loop_wakeups++;
 
-        /* 1. Accept new local macOS Metal process connections */
-        if (FD_ISSET(ls_fd, &rfds)) {
+        /* 1. Accept new local macOS Metal process connections (desktop lane=0 or compute lane=1) */
+        int accept_fds[2] = { ls_fd, comp_ls_fd };
+        uint8_t accept_lanes[2] = { XM2V_LANE_DESKTOP, XM2V_LANE_COMPUTE };
+        for (int li = 0; li < 2; li++) {
+            int afd = accept_fds[li];
+            if (afd < 0 || !FD_ISSET(afd, &rfds)) continue;
             for (;;) {
-                int cfd = accept(ls_fd, NULL, NULL);
+                int cfd = accept(afd, NULL, NULL);
                 if (cfd < 0) break;
                 if (cfd >= FD_SETSIZE) { close(cfd); continue; }
                 int fl = fcntl(cfd, F_GETFL, 0);
@@ -241,13 +263,19 @@ int main(int argc, char **argv) {
                 (void)setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sbsz, sizeof sbsz);
                 (void)setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &sbsz, sizeof sbsz);
                 int slot = 0;
-                for (int i = 1; i < MAX_CLIENTS; i++) {
-                    if (cl[i].fd < 0) { slot = i; break; }
+                for (int k = 0; k < MAX_CLIENTS - 1; k++) {
+                    int cand = ((next_slot_hint - 1 + k) % (MAX_CLIENTS - 1)) + 1;
+                    if (cl[cand].fd < 0) {
+                        slot = cand;
+                        next_slot_hint = (cand % (MAX_CLIENTS - 1)) + 1;
+                        break;
+                    }
                 }
                 if (!slot) { close(cfd); continue; }
                 cl[slot].fd = cfd;
-                queue_mux(&chan_tx, (uint32_t)slot, MUX_OPEN, NULL, 0);
-                if (verbose) fprintf(stderr, "xm2v-guestd: client %d opened\n", slot);
+                cl[slot].lane = accept_lanes[li];
+                queue_mux(&chan_tx, (uint32_t)slot, MUX_OPEN, cl[slot].lane, NULL, 0);
+                if (verbose) fprintf(stderr, "xm2v-guestd: client %d opened (lane=%u)\n", slot, cl[slot].lane);
             }
         }
 
@@ -257,13 +285,13 @@ int main(int argc, char **argv) {
             ssize_t r = read(cl[i].fd, io_tmp, sizeof io_tmp);
             if (r > 0) {
                 g_bytes_up += (unsigned long)r;
-                if (!queue_mux(&chan_tx, (uint32_t)i, MUX_DATA, io_tmp, (size_t)r)) {
+                if (!queue_mux(&chan_tx, (uint32_t)i, MUX_DATA, cl[i].lane, io_tmp, (size_t)r)) {
                     close(cl[i].fd); cl[i].fd = -1; bq_free(&cl[i].tx);
-                    queue_mux(&chan_tx, (uint32_t)i, MUX_CLOSE, NULL, 0);
+                    queue_mux(&chan_tx, (uint32_t)i, MUX_CLOSE, cl[i].lane, NULL, 0);
                 }
             } else if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) {
                 close(cl[i].fd); cl[i].fd = -1; bq_free(&cl[i].tx);
-                queue_mux(&chan_tx, (uint32_t)i, MUX_CLOSE, NULL, 0);
+                queue_mux(&chan_tx, (uint32_t)i, MUX_CLOSE, cl[i].lane, NULL, 0);
                 if (verbose) fprintf(stderr, "xm2v-guestd: client %d closed\n", i);
             }
         }
@@ -345,10 +373,12 @@ int main(int argc, char **argv) {
                     }
                     uint32_t cid = cur_mh.client_id;
                     uint32_t mt = XM2V_MUX_TYPE(cur_mh.type_flags);
-                    if (cid > 0 && cid < MAX_CLIENTS && cl[cid].fd >= 0) {
+                    uint8_t flane = (uint8_t)XM2V_MUX_LANE(cur_mh.type_flags);
+                    if (cid > 0 && cid < MAX_CLIENTS && cl[cid].fd >= 0 && flane == cl[cid].lane) {
                         if (mt == MUX_DATA && cur_mh.len > 0) {
                             if (!bq_append(&cl[cid].tx, rx_body, (size_t)cur_mh.len, MAX_CL_TX)) {
                                 close(cl[cid].fd); cl[cid].fd = -1; bq_free(&cl[cid].tx);
+                                queue_mux(&chan_tx, cid, MUX_CLOSE, cl[cid].lane, NULL, 0);
                             }
                         } else if (mt == MUX_CLOSE) {
                             close(cl[cid].fd); cl[cid].fd = -1; bq_free(&cl[cid].tx);
@@ -369,7 +399,7 @@ int main(int argc, char **argv) {
                 bq_consume(&cl[i].tx, (size_t)w);
             } else if (w < 0 && errno != EAGAIN && errno != EINTR) {
                 close(cl[i].fd); cl[i].fd = -1; bq_free(&cl[i].tx);
-                queue_mux(&chan_tx, (uint32_t)i, MUX_CLOSE, NULL, 0);
+                queue_mux(&chan_tx, (uint32_t)i, MUX_CLOSE, cl[i].lane, NULL, 0);
             }
         }
     }
@@ -382,6 +412,7 @@ int main(int argc, char **argv) {
     }
     bq_free(&chan_tx);
     free(rx_body);
+    if (comp_ls_fd >= 0) { close(comp_ls_fd); unlink(compute_sock_path); }
     close(ls_fd);
     unlink(sock_path);
     close(chan_fd);

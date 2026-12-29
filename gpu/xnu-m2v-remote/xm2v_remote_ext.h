@@ -14,6 +14,7 @@ extern "C" {
 #endif
 
 uint64_t xm2v_remote_caps(void);
+uint32_t xm2v_remote_lane(void);
 
 bool xm2v_remote_surface_publish(Xm2vTexture *tex, uint32_t surface_id, uint32_t plane,
                                  uint64_t gpu_gen, uint32_t width, uint32_t height,

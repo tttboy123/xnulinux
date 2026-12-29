@@ -32,6 +32,7 @@ const (
 type GPUSlot struct {
 	Index           int    `json:"index"`
 	Name            string `json:"name"`
+	Pool            string `json:"pool,omitempty"`
 	ICD             string `json:"icd"`
 	TotalVRAMMB     uint64 `json:"total_vram_mb"`
 	AllocatedVRAMMB uint64 `json:"allocated_vram_mb"`
@@ -59,12 +60,14 @@ type PoolConfig struct {
 type LeaseRequest struct {
 	SandboxID   uint64 `json:"sandbox_id"`
 	VRAMQuotaMB uint64 `json:"vram_quota_mb"`
+	Pool        string `json:"pool,omitempty"`
 	CertTTLSec  int    `json:"cert_ttl_sec,omitempty"`
 }
 
 type LeaseInfo struct {
 	SandboxID      uint64    `json:"sandbox_id"`
 	GPUIndex       int       `json:"gpu_index"`
+	Pool           string    `json:"pool,omitempty"`
 	Endpoint       string    `json:"endpoint"`
 	Transport      string    `json:"transport"`
 	VRAMQuotaMB    uint64    `json:"vram_quota_mb"`
@@ -103,8 +106,14 @@ type WorkerStats struct {
 	VRAMQuotaBytes     uint64 `json:"vram_quota_bytes"`
 	VRAMPeakBytes      uint64 `json:"vram_peak_bytes"`
 	VRAMQuotaRejects   uint64 `json:"vram_quota_rejects"`
-	HangTrips          uint64 `json:"hang_trips"`
-	CircuitTripped     uint32 `json:"circuit_tripped"`
+	HangTrips              uint64 `json:"hang_trips"`
+	CircuitTripped         uint32 `json:"circuit_tripped"`
+	ComputeDispatches      uint64 `json:"compute_dispatches"`
+	ComputeTimeUSTotal     uint64 `json:"compute_time_us_total"`
+	ComputeTimeUSWindow    uint64 `json:"compute_time_us_window"`
+	ComputeThrottleEvents  uint64 `json:"compute_throttle_events"`
+	ComputeDispatchRejects uint64 `json:"compute_dispatch_rejects"`
+	ComputeUpgradeHint     uint32 `json:"compute_upgrade_hint"`
 }
 
 type leaseState int
@@ -247,6 +256,11 @@ func (p *GPUPool) AcquireLease(req LeaseRequest) (LeaseInfo, error) {
 		existing.mu.Lock()
 		st := existing.state
 		existing.mu.Unlock()
+		if (req.Pool != "" && existing.gpuSlot.Pool != req.Pool) ||
+			(req.Pool == "" && existing.gpuSlot.Pool != "" && existing.gpuSlot.Pool != "desktop") {
+			p.mu.Unlock()
+			return LeaseInfo{}, fmt.Errorf("%w: sandbox %d already leased on pool %q (requested %q)", ErrInvalidReq, req.SandboxID, existing.gpuSlot.Pool, req.Pool)
+		}
 		if st != leaseReady {
 			p.mu.Unlock()
 			return LeaseInfo{}, ErrLeaseBusy
@@ -256,10 +270,18 @@ func (p *GPUPool) AcquireLease(req LeaseRequest) (LeaseInfo, error) {
 		return info, nil
 	}
 
-	// Least-Loaded bin-packing scheduler: pick GPU with maximum remaining free VRAM >= req.VRAMQuotaMB
+	// Layer-1 strict pool-label filter + Least-Loaded bin-packing scheduler:
+	// If req.Pool is specified, ONLY GPUs matching that exact pool tag are eligible;
+	// compute leases NEVER spill onto desktop GPUs (honest 429 ErrNoCapacity).
 	bestIdx := -1
 	var bestFree uint64
 	for i := range p.gpus {
+		if req.Pool != "" && p.gpus[i].Pool != req.Pool {
+			continue
+		}
+		if req.Pool == "" && p.gpus[i].Pool != "" && p.gpus[i].Pool != "desktop" {
+			continue
+		}
 		if p.gpus[i].TotalVRAMMB < p.gpus[i].AllocatedVRAMMB {
 			continue
 		}
@@ -315,6 +337,7 @@ func (p *GPUPool) AcquireLease(req LeaseRequest) (LeaseInfo, error) {
 		info: LeaseInfo{
 			SandboxID:     req.SandboxID,
 			GPUIndex:      gpuSlot.Index,
+			Pool:          gpuSlot.Pool,
 			Endpoint:      fmt.Sprintf("%s:%d", p.cfg.BindHost, port),
 			Transport:     p.cfg.Transport,
 			VRAMQuotaMB:   req.VRAMQuotaMB,
@@ -857,5 +880,13 @@ func ParseWorkerStats(b []byte) (WorkerStats, error) {
 	s.VRAMQuotaRejects = binary.LittleEndian.Uint64(b[168:176])
 	s.HangTrips = binary.LittleEndian.Uint64(b[176:184])
 	s.CircuitTripped = binary.LittleEndian.Uint32(b[184:188])
+	if len(b) >= 240 {
+		s.ComputeDispatches = binary.LittleEndian.Uint64(b[192:200])
+		s.ComputeTimeUSTotal = binary.LittleEndian.Uint64(b[200:208])
+		s.ComputeTimeUSWindow = binary.LittleEndian.Uint64(b[208:216])
+		s.ComputeThrottleEvents = binary.LittleEndian.Uint64(b[216:224])
+		s.ComputeDispatchRejects = binary.LittleEndian.Uint64(b[224:232])
+		s.ComputeUpgradeHint = binary.LittleEndian.Uint32(b[232:236])
+	}
 	return s, nil
 }

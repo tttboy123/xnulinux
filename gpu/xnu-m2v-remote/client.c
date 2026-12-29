@@ -6,22 +6,32 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
+#endif
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 #ifdef XR_SWITCH
 #include "gen_rename.h"
 #define xm2v_remote_caps xr_xm2v_remote_caps
+#define xm2v_remote_lane xr_xm2v_remote_lane
 #define xm2v_remote_surface_publish xr_xm2v_remote_surface_publish
 #define xm2v_remote_surface_import xr_xm2v_remote_surface_import
 #define xm2v_remote_surface_unpublish xr_xm2v_remote_surface_unpublish
@@ -472,40 +482,471 @@ static int xr_try_unix_sock(const char *path) {
     return fd;
 }
 
+static uint32_t xr_lane = XM2V_LANE_DESKTOP;
+static bool xr_lane_explicit = false;
+static _Atomic bool xr_upgrade_recorded = false;
+static char xr_exe_path[512] = "";
+static char xr_proc_name[128] = "";
+static char xr_learn_key[1024] = "";
+static bool xr_has_learn_key = false;
+static bool xr_identity_initialized = false;
+
+static const char *xr_auto_compute_file(void) {
+    const char *p = getenv("XM2V_AUTO_COMPUTE_FILE");
+    return (p && p[0]) ? p : "/tmp/xm2v-auto-compute.list";
+}
+
+static bool xr_get_self_exe(char *out, size_t outsz) {
+    if (!out || outsz < 2) return false;
+    out[0] = 0;
+#ifdef __APPLE__
+    char raw[PATH_MAX];
+    uint32_t sz = (uint32_t)sizeof raw;
+    if (_NSGetExecutablePath(raw, &sz) == 0 && raw[0]) {
+        char canon[PATH_MAX];
+        const char *p = realpath(raw, canon) ? canon : raw;
+        int k = snprintf(out, outsz, "%s", p);
+        if (k > 0 && (size_t)k < outsz) return true;
+        out[0] = 0;
+    }
+    return false;
+#else
+    ssize_t n = readlink("/proc/self/exe", out, outsz - 1);
+    /* Reject exact-fill buffer to prevent silent path truncation */
+    if (n > 0 && (size_t)n < outsz - 1) {
+        out[n] = 0;
+        return true;
+    }
+    out[0] = 0;
+    return false;
+#endif
+}
+
+static void xr_get_proc_name(const char *exe, char *out, size_t outsz) {
+    out[0] = 0;
+#ifndef __APPLE__
+    FILE *f = fopen("/proc/self/comm", "r");
+    if (f) {
+        if (fgets(out, (int)outsz, f)) {
+            out[strcspn(out, "\r\n")] = 0;
+        }
+        fclose(f);
+        if (out[0]) return;
+    }
+#endif
+    if (exe && exe[0]) {
+        const char *sl = strrchr(exe, '/');
+        snprintf(out, outsz, "%.*s", (int)(outsz - 1), sl ? sl + 1 : exe);
+    }
+}
+
+/* Safety fuse A: GUI compositors & dual-mode desktop apps that MUST NEVER be auto-learned */
+static bool xr_is_gui_protected(const char *name) {
+    if (!name || !name[0]) return false;
+    static const char *const deny[] = {
+        "WindowServer", "Dock", "Finder", "Safari", "SystemUIServer",
+        "ControlCenter", "loginwindow", "Google Chrome", "Chromium",
+        "WebKit", "com.apple.WebKit.WebContent", "com.apple.WebKit.GPU",
+        "Electron", "Terminal", "iTerm2", "Xorg", "Xwayland", "blender", NULL
+    };
+    for (int i = 0; deny[i]; i++) {
+        if (strcasecmp(name, deny[i]) == 0) return true;
+    }
+    return false;
+}
+
+/* Safety fuse B: Universal interpreters (case-insensitive to match macOS Framework "Python")
+ * must be keyed by (exe + canonical entry script/module), never by bare interpreter path. */
+static bool xr_is_python_name(const char *name) {
+    return name && (strcasecmp(name, "python") == 0 || strcasecmp(name, "python3") == 0 ||
+                    strncasecmp(name, "python3.", 8) == 0);
+}
+
+static bool xr_is_shell_name(const char *name) {
+    return name && (strcasecmp(name, "bash") == 0 || strcasecmp(name, "sh") == 0 || strcasecmp(name, "zsh") == 0);
+}
+
+static bool xr_is_node_name(const char *name) {
+    return name && (strcasecmp(name, "node") == 0 || strcasecmp(name, "nodejs") == 0);
+}
+
+static bool xr_is_deno_bun_name(const char *name) {
+    return name && (strcasecmp(name, "deno") == 0 || strcasecmp(name, "bun") == 0);
+}
+
+static bool xr_is_interpreter(const char *name) {
+    if (!name || !name[0]) return false;
+    return xr_is_python_name(name) || xr_is_node_name(name) || xr_is_deno_bun_name(name) ||
+           xr_is_shell_name(name) || strcasecmp(name, "ruby") == 0 || strcasecmp(name, "perl") == 0;
+}
+
+static bool xr_clean_key_str(const char *s) {
+    return s && s[0] && !strchr(s, '\n') && !strchr(s, '\r');
+}
+
+/* Detect if process called chdir() before this library loaded by comparing shell PWD vs getcwd().
+ * When PWD is set and points to a different directory inode than cwd, relative argv script paths
+ * cannot be safely resolved against cwd without risking mis-attributing a decoy file. */
+/* Fail-closed verification that current working directory matches shell PWD.
+ * If PWD is absent, relative, or cannot be stat'd, refuse to resolve relative script paths
+ * so post-chdir dlopen can never mis-learn a decoy script in the new directory. */
+static bool xr_cwd_matches_shell_pwd(void) {
+    const char *pwd = getenv("PWD");
+    if (!pwd || pwd[0] != '/') return false;
+    struct stat st_pwd, st_cwd;
+    if (stat(pwd, &st_pwd) != 0 || stat(".", &st_cwd) != 0) return false;
+    return st_pwd.st_dev == st_cwd.st_dev && st_pwd.st_ino == st_cwd.st_ino;
+}
+
+static bool xr_is_unix_sock(const char *path) {
+    if (!path || !path[0]) return false;
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISSOCK(st.st_mode);
+}
+
+/* Only accept a real existing regular file resolved via realpath(); reject relative script paths
+ * if chdir() already mutated cwd before startup identity capture. */
+static bool xr_resolve_existing_script(const char *arg, char *out, size_t outsz) {
+    if (!xr_clean_key_str(arg)) return false;
+    if (arg[0] != '/' && !xr_cwd_matches_shell_pwd()) return false;
+    char canon[PATH_MAX];
+    if (!realpath(arg, canon) || !xr_clean_key_str(canon)) return false;
+    struct stat st;
+    if (stat(canon, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    int n = snprintf(out, outsz, "%s", canon);
+    return n > 0 && (size_t)n < outsz;
+}
+
+static bool xr_extract_interpreter_target(const char *pname, const char *exe_base, char *out, size_t outsz) {
+    int argc = 0;
+    char **argv = NULL;
+#ifdef __APPLE__
+    int *pargc = _NSGetArgc();
+    char ***pargv = _NSGetArgv();
+    if (!pargc || !pargv || !*pargv || *pargc <= 1) return false;
+    argc = *pargc;
+    argv = *pargv;
+#else
+    char *argv_local[64];
+    char buf[4096];
+    FILE *f = fopen("/proc/self/cmdline", "rb");
+    if (!f) return false;
+    size_t n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    /* Reject truncated cmdline (buffer filled completely) */
+    if (n == 0 || n >= sizeof buf) return false;
+    buf[n] = 0;
+    size_t pos = 0;
+    while (pos < n && argc < 64) {
+        argv_local[argc++] = buf + pos;
+        pos += strlen(buf + pos) + 1;
+    }
+    if (pos < n) return false; /* more than 64 argv entries: refuse to guess */
+    argv = argv_local;
+    if (argc <= 1) return false;
+#endif
+    bool is_py = xr_is_python_name(pname) || xr_is_python_name(exe_base);
+    bool is_sh = xr_is_shell_name(pname) || xr_is_shell_name(exe_base);
+    bool is_node = xr_is_node_name(pname) || xr_is_node_name(exe_base);
+    bool is_deno_bun = xr_is_deno_bun_name(pname) || xr_is_deno_bun_name(exe_base);
+
+    bool end_opts = false;
+    bool subcmd_seen = false;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!a || !a[0]) continue;
+        if (strcmp(a, "-") == 0) return false; /* stdin script has no stable identity, even after -- */
+        if (!end_opts && strcmp(a, "--") == 0) { end_opts = true; continue; }
+        if (!end_opts && a[0] == '-') {
+            if (is_py) {
+                if (a[1] == '-') {
+                    if (strcmp(a, "--check-hash-based-pycs") == 0) i++;
+                    continue;
+                }
+                /* Parse Python bundled short flags like -Ic '...' or -Im pkg.train */
+                for (const char *c = a + 1; *c; c++) {
+                    if (*c == 'c') return false;
+                    if (*c == 'm') {
+                        const char *mod = c[1] ? (c + 1) : ((i + 1 < argc) ? argv[++i] : NULL);
+                        char cwd[PATH_MAX];
+                        if (!xr_cwd_matches_shell_pwd()) return false;
+                        if (!xr_clean_key_str(mod) || !getcwd(cwd, sizeof cwd) || !xr_clean_key_str(cwd)) return false;
+                        const char *venv = getenv("VIRTUAL_ENV");
+                        if (!venv || !venv[0]) venv = getenv("CONDA_PREFIX");
+                        const char *a0 = (argc > 0 && xr_clean_key_str(argv[0])) ? argv[0] : "";
+                        int k;
+                        if (venv && xr_clean_key_str(venv)) {
+                            k = snprintf(out, outsz, "venv=%s::argv0=%s::cwd=%s::-m:%s", venv, a0, cwd, mod);
+                        } else if (strchr(a0, '/') != NULL) {
+                            k = snprintf(out, outsz, "argv0=%s::cwd=%s::-m:%s", a0, cwd, mod);
+                        } else {
+                            /* Bare `python3 -m mod` without VIRTUAL_ENV/CONDA_PREFIX or explicit path
+                             * cannot reliably distinguish PATH-selected virtualenvs; fail closed. */
+                            return false;
+                        }
+                        return k > 0 && (size_t)k < outsz;
+                    }
+                    if (*c == 'W' || *c == 'X') {
+                        if (!c[1]) i++;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (is_sh) {
+                if (a[1] != '-') {
+                    for (const char *c = a + 1; *c; c++) {
+                        if (*c == 'c') return false; /* bash -lc / sh -c inline command */
+                        if (*c == 'o') { if (!c[1]) i++; break; }
+                    }
+                } else if (strcmp(a, "--command") == 0) {
+                    return false;
+                }
+                continue;
+            }
+            if (is_node) {
+                if (strcmp(a, "-e") == 0 || strcmp(a, "--eval") == 0 ||
+                    strcmp(a, "-p") == 0 || strcmp(a, "--print") == 0) {
+                    return false;
+                }
+                if (strcmp(a, "-r") == 0 || strcmp(a, "--require") == 0 ||
+                    strcmp(a, "--import") == 0 || strcmp(a, "--loader") == 0 ||
+                    strcmp(a, "--experimental-loader") == 0 || strcmp(a, "-C") == 0 ||
+                    strcmp(a, "--conditions") == 0 || strcmp(a, "--env-file") == 0) {
+                    i++;
+                }
+                continue;
+            }
+            if (is_deno_bun) {
+                if (strcmp(a, "-e") == 0 || strcmp(a, "--eval") == 0 || strcmp(a, "-p") == 0) return false;
+                if (strcmp(a, "--config") == 0 || strcmp(a, "-c") == 0 ||
+                    strcmp(a, "--import-map") == 0 || strcmp(a, "--preload") == 0 ||
+                    strcmp(a, "-r") == 0) {
+                    i++;
+                }
+                continue;
+            }
+            /* ruby / perl */
+            if (strcmp(a, "-e") == 0 || strcmp(a, "-E") == 0) return false;
+            if (strcmp(a, "-I") == 0 || strcmp(a, "-r") == 0) i++;
+            continue;
+        }
+        /* For deno/bun, skip leading 'run' subcommand before the script path */
+        if (is_deno_bun && !subcmd_seen) {
+            subcmd_seen = true;
+            if (strcmp(a, "run") == 0) continue;
+            if (strcmp(a, "eval") == 0 || strcmp(a, "repl") == 0) return false;
+        }
+        return xr_resolve_existing_script(a, out, outsz);
+    }
+    return false;
+}
+
+static bool xr_build_learn_key(const char *exe, const char *pname, char *out, size_t outsz) {
+    out[0] = 0;
+    const char *exe_base = (exe && exe[0]) ? (strrchr(exe, '/') ? strrchr(exe, '/') + 1 : exe) : "";
+    if (xr_is_gui_protected(pname) || xr_is_gui_protected(exe_base)) return false;
+
+    const char *base_id = (exe && exe[0]) ? exe : pname;
+    if (!xr_clean_key_str(base_id)) return false;
+
+    if (xr_is_interpreter(pname) || xr_is_interpreter(exe_base)) {
+        char script[512];
+        if (!xr_extract_interpreter_target(pname, exe_base, script, sizeof script)) {
+            return false; /* inline -c / REPL / unresolvable target: do not lock global interpreter */
+        }
+        int n = snprintf(out, outsz, "%s::%s", base_id, script);
+        return n > 0 && (size_t)n < outsz;
+    }
+
+    int n = snprintf(out, outsz, "%s", base_id);
+    return n > 0 && (size_t)n < outsz;
+}
+
+static __attribute__((constructor)) void xr_capture_startup_identity(void) {
+    if (xr_identity_initialized) return;
+    xr_identity_initialized = true;
+    xr_get_self_exe(xr_exe_path, sizeof xr_exe_path);
+    xr_get_proc_name(xr_exe_path, xr_proc_name, sizeof xr_proc_name);
+    xr_has_learn_key = xr_build_learn_key(xr_exe_path, xr_proc_name, xr_learn_key, sizeof xr_learn_key);
+}
+
+/* Rule 4: Behavior-triggered self-learning registry (populated ONLY after hitting Card A guardrails) */
+static bool xr_in_auto_compute_list(const char *key) {
+    if (!key || !key[0]) return false;
+    FILE *f = fopen(xr_auto_compute_file(), "r");
+    if (!f) return false;
+    char line[1152];
+    bool found = false;
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0] && strcmp(line, key) == 0) { found = true; break; }
+    }
+    fclose(f);
+    return found;
+}
+
+static void xr_auto_remember_compute_exe(void) {
+    if (atomic_load(&xr_upgrade_recorded)) return;
+    const char *auto_env = getenv("XM2V_GPU_AUTO_LANE");
+    if (auto_env && auto_env[0] == '0') return;
+
+    if (!xr_has_learn_key || !xr_learn_key[0]) {
+        fprintf(stderr, "xm2v: heavy compute detected without stable script/binary identity; rerun with 'gpu-run' for dedicated Compute Card B\n");
+        atomic_store(&xr_upgrade_recorded, true);
+        return;
+    }
+
+    const char *path = xr_auto_compute_file();
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (fd < 0) return;
+    bool persisted = false;
+    if (flock(fd, LOCK_EX) == 0) {
+        int dup_fd = dup(fd);
+        FILE *fp = dup_fd >= 0 ? fdopen(dup_fd, "r+") : NULL;
+        if (!fp && dup_fd >= 0) close(dup_fd);
+        if (fp) {
+            char line[1152];
+            bool exists = false;
+            while (fgets(line, sizeof line, fp)) {
+                line[strcspn(line, "\r\n")] = 0;
+                if (strcmp(line, xr_learn_key) == 0) { exists = true; break; }
+            }
+            if (exists) {
+                persisted = true;
+            } else {
+                if (fseek(fp, 0, SEEK_END) == 0 &&
+                    fprintf(fp, "%s\n", xr_learn_key) > 0 &&
+                    fflush(fp) == 0) {
+                    persisted = true;
+                    fprintf(stderr, "xm2v: learned heavy-compute workload '%s' -> next run will auto-route to Compute Card B (lane=1)\n", xr_learn_key);
+                }
+            }
+            fclose(fp);
+        }
+        flock(fd, LOCK_UN);
+    }
+    close(fd);
+    if (persisted) atomic_store(&xr_upgrade_recorded, true);
+}
+
 static bool xr_connect(void) {
     char addr[256] = "";
     const char *e = getenv("XM2V_REMOTE");
     const char *gsock = getenv("XM2V_GUEST_SOCK");
+    const char *csock = getenv("XM2V_COMPUTE_SOCK");
     const char *gchan = getenv("XM2V_CHAN");
     const char *force_hc = getenv("XM2V_FORCE_HOSTCALL");
     bool allow_guestd = !(force_hc && force_hc[0] && strcmp(force_hc, "0") != 0);
 
-    /* Priority 1 (Phase 2 zero-polling guest daemon): Unix socket to xm2v-guestd.
-     * Explicit XM2V_GUEST_SOCK is strict; otherwise auto-probe standard daemon paths
-     * so launchd-spawned macOS system apps (WindowServer, Finder, Dock, Safari) use
-     * /dev/xnuchan1 automatically without env var injection, falling back to XnuDrm if absent. */
-    if (!e && allow_guestd && gsock && gsock[0]) {
-        int fd = xr_try_unix_sock(gsock);
-        if (fd >= 0) {
-            xr_fd = fd;
-            xr_direct_mux = false; /* xm2v-guestd frames MUX_OPEN/MUX_DATA/MUX_CLOSE */
-            xr_is_char_fd = false;
-            xr_start_threads();
-            return true;
+    /* Ensure startup workload identity is captured (normally captured earlier in constructor before main/chdir) */
+    if (!xr_identity_initialized) xr_capture_startup_identity();
+
+    /* Unified compute socket discovery (exact same priority order as gpu-run):
+     *   1. XM2V_COMPUTE_SOCK
+     *   2. ${XM2V_GUEST_SOCK}.compute (when present & unix socket)
+     *   3. /tmp/xm2v-compute.sock or /var/run/xm2v-compute.sock (when present & unix socket) */
+    char derived_csock[256] = "";
+    const char *avail_csock = NULL;
+    if (csock && csock[0]) {
+        avail_csock = csock;
+    } else {
+        if (gsock && gsock[0]) {
+            snprintf(derived_csock, sizeof derived_csock, "%s.compute", gsock);
+            if (xr_is_unix_sock(derived_csock)) {
+                avail_csock = derived_csock;
+            }
         }
-        snprintf(xr_err, sizeof xr_err, "XM2V_GUEST_SOCK %s: %s", gsock, strerror(errno));
-        return false;
+        if (!avail_csock && xr_is_unix_sock("/tmp/xm2v-compute.sock")) {
+            avail_csock = "/tmp/xm2v-compute.sock";
+        }
+        if (!avail_csock && xr_is_unix_sock("/var/run/xm2v-compute.sock")) {
+            avail_csock = "/var/run/xm2v-compute.sock";
+        }
+        if (!avail_csock && derived_csock[0]) {
+            avail_csock = derived_csock;
+        }
     }
-    if (!e && allow_guestd && !(gchan && gchan[0])) {
-        static const char *const default_socks[] = { "/var/run/xm2v-guest.sock", "/tmp/xm2v-guest.sock" };
-        for (size_t i = 0; i < sizeof(default_socks) / sizeof(default_socks[0]); i++) {
-            int fd = xr_try_unix_sock(default_socks[i]);
-            if (fd >= 0) {
-                xr_fd = fd;
-                xr_direct_mux = false;
-                xr_is_char_fd = false;
-                xr_start_threads();
-                return true;
+
+    /* Clean 1 + 4 routing model (zero process-name guesswork):
+     *   Rule 1: Explicit override via gpu-run / XM2V_GPU_LANE / XM2V_GPU (desktop|0 vs compute|1)
+     *   Rule 4: Behavior-triggered self-learning memory (only workloads that previously hit Card A guardrails)
+     *   Default: Desktop Card A (lane=0) with Layer-2 guardrails */
+    const char *lane_env = getenv("XM2V_GPU_LANE");
+    if (!lane_env || !lane_env[0]) lane_env = getenv("XM2V_GPU");
+    xr_lane = XM2V_LANE_DESKTOP;
+    xr_lane_explicit = false;
+
+    if (lane_env && lane_env[0]) {
+        xr_lane_explicit = true;
+        if (strcmp(lane_env, "compute") == 0 || strcmp(lane_env, "COMPUTE") == 0 || strcmp(lane_env, "1") == 0) {
+            xr_lane = XM2V_LANE_COMPUTE;
+        } else {
+            xr_lane = XM2V_LANE_DESKTOP;
+        }
+    } else {
+        const char *auto_env = getenv("XM2V_GPU_AUTO_LANE");
+        bool auto_on = (!auto_env || auto_env[0] != '0');
+        bool csock_ready = xr_is_unix_sock(avail_csock);
+        if (auto_on && csock_ready && xr_has_learn_key && xr_in_auto_compute_list(xr_learn_key)) {
+            xr_lane = XM2V_LANE_COMPUTE;
+            fprintf(stderr, "xm2v: auto-lane=compute (reason=auto-learned, key=%s)\n", xr_learn_key);
+        }
+    }
+
+    /* Priority 1 (Phase 2/Dual-Lane zero-polling guest daemon): Unix socket to xm2v-guestd.
+     * Explicit compute lane NEVER silently falls back to desktop on failure.
+     * Desktop lane auto-probes standard launchd daemon sockets when XM2V_GUEST_SOCK is unset. */
+    if (!e && allow_guestd) {
+        if (xr_lane == XM2V_LANE_COMPUTE) {
+            if (avail_csock && avail_csock[0]) {
+                int fd = xr_try_unix_sock(avail_csock);
+                if (fd >= 0) {
+                    xr_fd = fd;
+                    xr_direct_mux = false;
+                    xr_is_char_fd = false;
+                    xr_start_threads();
+                    return true;
+                }
+                if (xr_lane_explicit) {
+                    snprintf(xr_err, sizeof xr_err, "XM2V_COMPUTE_SOCK %s: %s", avail_csock, strerror(errno));
+                    return false;
+                }
+                fprintf(stderr, "xm2v: auto-lane compute socket %s unavailable (%s); falling back to desktop lane\n",
+                        avail_csock, strerror(errno));
+                xr_lane = XM2V_LANE_DESKTOP;
+            } else if (xr_lane_explicit) {
+                snprintf(xr_err, sizeof xr_err, "XM2V_COMPUTE_SOCK not found (compute lane explicitly requested)");
+                return false;
+            } else {
+                xr_lane = XM2V_LANE_DESKTOP;
+            }
+        }
+        if (xr_lane == XM2V_LANE_DESKTOP) {
+            if (gsock && gsock[0]) {
+                int fd = xr_try_unix_sock(gsock);
+                if (fd >= 0) {
+                    xr_fd = fd;
+                    xr_direct_mux = false;
+                    xr_is_char_fd = false;
+                    xr_start_threads();
+                    return true;
+                }
+                snprintf(xr_err, sizeof xr_err, "XM2V_GUEST_SOCK %s: %s", gsock, strerror(errno));
+                return false;
+            }
+            if (!(gchan && gchan[0])) {
+                static const char *const default_socks[] = { "/var/run/xm2v-guest.sock", "/tmp/xm2v-guest.sock" };
+                for (size_t i = 0; i < sizeof(default_socks) / sizeof(default_socks[0]); i++) {
+                    int fd = xr_try_unix_sock(default_socks[i]);
+                    if (fd >= 0) {
+                        xr_fd = fd;
+                        xr_direct_mux = false;
+                        xr_is_char_fd = false;
+                        xr_start_threads();
+                        return true;
+                    }
+                }
             }
         }
     }
@@ -520,7 +961,7 @@ static bool xr_connect(void) {
         xr_fd = fd;
         xr_direct_mux = true;
         xr_is_char_fd = true;
-        struct xm2v_mux_hdr om = { .client_id = 1, .type_flags = MUX_OPEN, .len = 0 };
+        struct xm2v_mux_hdr om = { .client_id = 1, .type_flags = XM2V_MUX_MAKE_TF(MUX_OPEN, xr_lane), .len = 0 };
         if (!xr_send_raw(&om, sizeof om)) { close(fd); xr_fd = -1; return false; }
         xr_start_threads();
         return true;
@@ -528,6 +969,10 @@ static bool xr_connect(void) {
 
 #ifdef __APPLE__
     if (!e) {
+        if (xr_lane == XM2V_LANE_COMPUTE) {
+            snprintf(xr_err, sizeof xr_err, "compute lane requires XM2V_COMPUTE_SOCK or XM2V_GUEST_SOCK (legacy hostcall is desktop-only)");
+            return false;
+        }
         io_service_t sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuCpuMetalAccelerator"));
         if (!sv) sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuDrm"));
         kern_return_t kr = sv ? IOServiceOpen(sv, mach_task_self(), XNUDRM_CONNECT_TYPE, &xr_conn) : KERN_FAILURE;
@@ -592,6 +1037,12 @@ Xm2vDevice *xm2v_device_open_direct(const char *loader, void *pfn, const char *i
     if (ans && len >= 16) memcpy(&xr_server_caps, ans + 8, 8);
     free(ans);
     if (!ok) { snprintf(xr_err, sizeof xr_err, "the renderer could not open its device"); return 0; }
+    /* Plan 1 cross-card guard: compute lane (Card B) must never publish/import VRAM handles
+     * with desktop WindowServer (Card A). Pure compute buffers stay 100% in Card B VRAM;
+     * any accidental windowed IOSurface cleanly falls back to CPU shared-memory syncToIOSurface. */
+    if (xr_lane == XM2V_LANE_COMPUTE) {
+        xr_server_caps &= ~(XM2V_CAP_REMOTE_IOSURFACE | XM2V_CAP_REMOTE_PRESENT | XM2V_CAP_SHARED_EVENT_XPROC);
+    }
     return (Xm2vDevice *)d;
 }
 Xm2vDevice *xm2v_device_open(const char *loader, const char *icd, const char *cache) { return xm2v_device_open_direct(loader, 0, icd, cache); }
@@ -728,10 +1179,12 @@ bool xm2v_texture_get_bytes(const Xm2vTexture *tex, void *out, uint64_t bpr, uin
 /* ---- Phase 1 Remote Extensions (xm2v_remote_ext.h) ---- */
 
 uint64_t xm2v_remote_caps(void) { return xr_server_caps; }
+uint32_t xm2v_remote_lane(void) { return xr_lane; }
 
 bool xm2v_remote_surface_publish(Xm2vTexture *tex, uint32_t surface_id, uint32_t plane,
                                  uint64_t gpu_gen, uint32_t width, uint32_t height,
                                  uint64_t pixel_format) {
+    if (xr_lane == XM2V_LANE_COMPUTE) return false;
     if (!tex || !surface_id || xr_fd < 0 || xr_dead) return false;
     xr_lock();
     uint8_t *m = xr_begin(OP_SURFACE_PUBLISH, xr_req()); uint64_t req = xr_cur_req;
@@ -743,6 +1196,7 @@ bool xm2v_remote_surface_publish(Xm2vTexture *tex, uint32_t surface_id, uint32_t
 
 Xm2vTexture *xm2v_remote_surface_import(Xm2vDevice *dev, uint32_t surface_id, uint32_t plane,
                                         uint64_t expected_gen, const Xm2vTextureDesc *desc) {
+    if (xr_lane == XM2V_LANE_COMPUTE) return NULL;
     if (!dev || !surface_id || !desc || xr_fd < 0 || xr_dead) return NULL;
     xr_lock();
     struct xh *nh = xr_new(K_Xm2vTexture, 0);
@@ -769,6 +1223,7 @@ bool xm2v_remote_surface_unpublish(uint32_t surface_id, uint32_t plane, uint64_t
 bool xm2v_remote_present_texture(Xm2vTexture *tex, uint32_t surface_id, uint32_t width,
                                  uint32_t height, uint64_t pixel_format,
                                  uint64_t frame_seq, uint64_t pts_ns, uint64_t flags) {
+    if (xr_lane == XM2V_LANE_COMPUTE) return false;
     if (!tex || xr_fd < 0 || xr_dead) return false;
     xr_lock();
     uint8_t *m = xr_begin(OP_SURFACE_PRESENT, 0);
@@ -938,19 +1393,24 @@ bool xm2v_command_buffer_commit(Xm2vCommandBuffer *c) {
 }
 static void xr_took_status_id(uint64_t id, uint64_t serial, uint8_t *d, uint64_t len) {
     if (!d || len < 16) return;
-    uint64_t status, el; memcpy(&status, d, 8); memcpy(&el, d + 8, 8);
+    uint64_t raw_status, el; memcpy(&raw_status, d, 8); memcpy(&el, d + 8, 8);
+    uint32_t st = (uint32_t)raw_status;
+    bool upgrade_hint = (raw_status & XM2V_CB_HINT_UPGRADE_COMPUTE) != 0;
     xr_lock();
     struct xh *cb = id < xr_ntab ? xr_tab[id] : 0;
     if (cb && cb->kind == K_Xm2vCommandBuffer && cb->serial == serial && el <= len - 16) {
         cb->asked = false;
         if (!cb->final) {
-            cb->status = (uint32_t)status;
-            if (status >= 4) cb->final = true;
+            cb->status = st;
+            if (st >= 4) cb->final = true;
             if (el) { free(cb->err); cb->err = malloc((size_t)el + 1); memcpy(cb->err, d + 16, (size_t)el); cb->err[el] = 0; }
         }
         xr_take_ranges(d + 16 + ((el + 7) & ~7ull), d + len, 0);
     }
     xr_unlock();
+    if (upgrade_hint && xr_lane == XM2V_LANE_DESKTOP && !xr_lane_explicit) {
+        xr_auto_remember_compute_exe();
+    }
 }
 static void xr_lost(struct xh *cb) {
     if (!xr_dead || cb->final || !cb->committed) return;

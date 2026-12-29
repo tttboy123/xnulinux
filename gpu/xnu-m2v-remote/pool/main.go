@@ -411,12 +411,20 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# HELP xm2v_pool_vram_allocated_mb Allocated sandbox VRAM quota per GPU (MiB)\n")
 	fmt.Fprintf(w, "# TYPE xm2v_pool_vram_allocated_mb gauge\n")
 	for _, g := range gpus {
-		fmt.Fprintf(w, "xm2v_pool_vram_allocated_mb{gpu=\"%d\",name=\"%s\"} %d\n", g.Index, g.Name, g.AllocatedVRAMMB)
+		if g.Pool != "" {
+			fmt.Fprintf(w, "xm2v_pool_vram_allocated_mb{gpu=\"%d\",name=\"%s\",pool=\"%s\"} %d\n", g.Index, g.Name, g.Pool, g.AllocatedVRAMMB)
+		} else {
+			fmt.Fprintf(w, "xm2v_pool_vram_allocated_mb{gpu=\"%d\",name=\"%s\"} %d\n", g.Index, g.Name, g.AllocatedVRAMMB)
+		}
 	}
 	fmt.Fprintf(w, "# HELP xm2v_pool_active_sandboxes Active macOS sandboxes per GPU\n")
 	fmt.Fprintf(w, "# TYPE xm2v_pool_active_sandboxes gauge\n")
 	for _, g := range gpus {
-		fmt.Fprintf(w, "xm2v_pool_active_sandboxes{gpu=\"%d\",name=\"%s\"} %d\n", g.Index, g.Name, g.ActiveSandboxes)
+		if g.Pool != "" {
+			fmt.Fprintf(w, "xm2v_pool_active_sandboxes{gpu=\"%d\",name=\"%s\",pool=\"%s\"} %d\n", g.Index, g.Name, g.Pool, g.ActiveSandboxes)
+		} else {
+			fmt.Fprintf(w, "xm2v_pool_active_sandboxes{gpu=\"%d\",name=\"%s\"} %d\n", g.Index, g.Name, g.ActiveSandboxes)
+		}
 	}
 	fmt.Fprintf(w, "# HELP xm2v_pool_worker_restarts_total Total worker process restarts\n")
 	fmt.Fprintf(w, "# TYPE xm2v_pool_worker_restarts_total counter\n")
@@ -462,6 +470,8 @@ func main() {
 	transport := flag.String("transport", "quic", "worker transport: quic or tcp")
 	gpuCount := flag.Int("gpus", 1, "number of GPUs managed by this pool node")
 	gpuVRAMMB := flag.Uint64("gpu-vram-mb", 22000, "usable VRAM budget per GPU (MiB)")
+	defaultPool := flag.String("pool", "", "default pool tag for GPUs (e.g. desktop, compute, heavy)")
+	gpuPoolsCSV := flag.String("gpu-pools", "", "optional comma-separated per-GPU pool tags (e.g. desktop,compute)")
 	token := flag.String("control-token", os.Getenv("XM2V_POOL_TOKEN"), "optional Bearer control token")
 	enableHooks := flag.Bool("enable-test-hooks", false, "enable CTRL_INJECT_HANG test hooks on workers")
 	deltaCacheMaxMB := flag.Uint64("delta-cache-max-mb", 128, "per-sandbox private delta shader cache cap (MiB)")
@@ -471,9 +481,19 @@ func main() {
 	webrtcSTUN := flag.String("webrtc-stun", "", "optional STUN server URL")
 	flag.Parse()
 
+	var perGPUPools []string
+	if strings.TrimSpace(*gpuPoolsCSV) != "" {
+		for _, tok := range strings.Split(*gpuPoolsCSV, ",") {
+			perGPUPools = append(perGPUPools, strings.TrimSpace(tok))
+		}
+	}
 	gpus := make([]GPUSlot, *gpuCount)
 	for i := 0; i < *gpuCount; i++ {
-		gpus[i] = GPUSlot{Index: i, Name: fmt.Sprintf("gpu-%d", i), ICD: *icd, TotalVRAMMB: *gpuVRAMMB, MaxNVENC: 32}
+		ptag := *defaultPool
+		if i < len(perGPUPools) && perGPUPools[i] != "" {
+			ptag = perGPUPools[i]
+		}
+		gpus[i] = GPUSlot{Index: i, Name: fmt.Sprintf("gpu-%d", i), Pool: ptag, ICD: *icd, TotalVRAMMB: *gpuVRAMMB, MaxNVENC: 32}
 	}
 	pool, err := NewGPUPool(PoolConfig{
 		WorkerBin:       *workerBin,

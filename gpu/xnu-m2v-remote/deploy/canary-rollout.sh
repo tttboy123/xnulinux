@@ -6,6 +6,7 @@ set -euo pipefail
 POOL_URL="${POOL_URL:-http://127.0.0.1:19580}"
 SANDBOX_ID="${SANDBOX_ID:-91}"
 QUOTA_MB="${QUOTA_MB:-1024}"
+POOL="${POOL:-}"
 AUTH_HEADER=()
 if [ -n "${XM2V_POOL_TOKEN:-}" ]; then
   AUTH_HEADER=(-H "Authorization: Bearer ${XM2V_POOL_TOKEN}")
@@ -17,10 +18,14 @@ echo ""
 curl -fsS "${AUTH_HEADER[@]}" "${POOL_URL}/v1/cache/status"
 echo ""
 
-echo "=== [2/5] Verify canary lease ${SANDBOX_ID} (quota=${QUOTA_MB} MiB) ==="
+echo "=== [2/5] Verify canary lease ${SANDBOX_ID} (quota=${QUOTA_MB} MiB, pool=${POOL:-any}) ==="
+LEASE_BODY="{\"sandbox_id\":${SANDBOX_ID},\"vram_quota_mb\":${QUOTA_MB}}"
+if [ -n "${POOL}" ]; then
+  LEASE_BODY="{\"sandbox_id\":${SANDBOX_ID},\"vram_quota_mb\":${QUOTA_MB},\"pool\":\"${POOL}\"}"
+fi
 curl -fsS "${AUTH_HEADER[@]}" -X POST "${POOL_URL}/v1/leases" \
   -H "Content-Type: application/json" \
-  -d "{\"sandbox_id\":${SANDBOX_ID},\"vram_quota_mb\":${QUOTA_MB}}" >/dev/null
+  -d "${LEASE_BODY}" >/dev/null
 
 echo "=== [3/5] Check worker stats & live escape-hatch mode toggle ==="
 curl -fsS "${AUTH_HEADER[@]}" "${POOL_URL}/v1/leases/${SANDBOX_ID}/stats"

@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# gpu-run: Run a compute-heavy command on the dedicated Compute GPU lane (Card B)
+# while keeping desktop WindowServer and GUI apps isolated on the Desktop GPU lane (Card A).
+set -eu
+
+if [ "$#" -lt 1 ]; then
+    echo "usage: gpu-run <command> [args...]" >&2
+    exit 2
+fi
+
+export XM2V_GPU_LANE=compute
+export XM2V_GPU=compute
+export XM2V_ZERO_READBACK_IOSURFACE=0
+
+if [ -z "${XM2V_COMPUTE_SOCK:-}" ]; then
+    if [ -n "${XM2V_GUEST_SOCK:-}" ] && [ -S "${XM2V_GUEST_SOCK}.compute" ]; then
+        export XM2V_COMPUTE_SOCK="${XM2V_GUEST_SOCK}.compute"
+    elif [ -S "/tmp/xm2v-compute.sock" ]; then
+        export XM2V_COMPUTE_SOCK="/tmp/xm2v-compute.sock"
+    fi
+fi
+
+exec "$@"

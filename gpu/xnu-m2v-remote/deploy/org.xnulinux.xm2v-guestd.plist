@@ -11,6 +11,8 @@
     <string>/dev/xnuchan1</string>
     <string>--sock</string>
     <string>/tmp/xm2v-guest.sock</string>
+    <string>--compute-sock</string>
+    <string>/tmp/xm2v-compute.sock</string>
   </array>
   <key>RunAtLoad</key>
   <true/>

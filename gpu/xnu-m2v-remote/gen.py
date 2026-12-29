@@ -13,6 +13,7 @@ src = re.sub(r'//[^\n]*', '', src)
 HANDLES = re.findall(r'typedef struct (Xm2v\w+) \1;', src)
 BLOBS = ['Xm2vTextureDesc', 'Xm2vSamplerDesc', 'Xm2vDepthStencilDesc']
 SCALARS = {'uint64_t', 'uint32_t', 'int64_t', 'bool', 'uint8_t', 'size_t', 'float', 'double'}
+SERVER_MANUAL = {'xm2v_compute_encoder_new', 'xm2v_compute_encoder_dispatch_threadgroups', 'xm2v_compute_encoder_dispatch_threads', 'xm2v_compute_encoder_dispatch_threadgroups_indirect'}
 MANUAL = set('''xm2v_last_error xm2v_device_open xm2v_device_open_direct xm2v_device_release xm2v_device_name
 xm2v_device_max_threads_per_threadgroup xm2v_buffer_new xm2v_buffer_new_page_aligned xm2v_buffer_new_no_copy
 xm2v_buffer_new_no_copy_dealloc xm2v_buffer_release xm2v_buffer_contents xm2v_buffer_length xm2v_buffer_did_modify_range
@@ -111,6 +112,8 @@ for ret, name, params in protos:
         elif ret == 'bool': c.append('    return true;')
     c.append('}')
     cl.append('\n'.join(c))
+    if name in SERVER_MANUAL:
+        continue
     s = [f'case OP_{name}: {{']
     args = []
     if isnew: s.append('    uint64_t nid = sv_u64(&P, &m);')

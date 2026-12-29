@@ -8,6 +8,8 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"net"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -302,5 +304,122 @@ func TestGPUPoolSchedulerAutoHealAndMetrics(t *testing.T) {
 	caps := pool.Capabilities()
 	if caps[0].AllocatedVRAMMB != 0 || caps[1].AllocatedVRAMMB != 0 || caps[0].ActiveSandboxes != 0 || caps[1].ActiveSandboxes != 0 {
 		t.Fatalf("expected 0 allocated VRAM/sandboxes after release, got %+v", caps)
+	}
+}
+
+func TestHelperMockWorker(t *testing.T) {
+	if os.Getenv("XM2V_TEST_MOCK_WORKER") != "1" {
+		return
+	}
+	var mgmtSock string
+	for i := 0; i < len(os.Args); i++ {
+		if os.Args[i] == "--mgmt-sock" && i+1 < len(os.Args) {
+			mgmtSock = os.Args[i+1]
+		}
+	}
+	if mgmtSock == "" {
+		os.Exit(2)
+	}
+	_ = os.Remove(mgmtSock)
+	ln, err := net.Listen("unix", mgmtSock)
+	if err != nil {
+		os.Exit(3)
+	}
+	defer ln.Close()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			os.Exit(0)
+		}
+		go func(conn net.Conn) {
+			defer conn.Close()
+			var hdr [24]byte
+			if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+				return
+			}
+			reqID := binary.LittleEndian.Uint64(hdr[8:16])
+			bodyLen := binary.LittleEndian.Uint64(hdr[16:24])
+			if bodyLen > 0 && bodyLen < 1<<20 {
+				_, _ = io.CopyN(io.Discard, conn, int64(bodyLen))
+			}
+			var ans [24]byte
+			binary.LittleEndian.PutUint64(ans[0:8], reqID)
+			// status = 0, flags = 0, len = 0
+			_, _ = conn.Write(ans[:])
+		}(c)
+	}
+}
+
+func TestPoolIsolationStrictNoSpill(t *testing.T) {
+	t.Setenv("XM2V_TEST_MOCK_WORKER", "1")
+	dir := t.TempDir()
+	// Wrapper script invokes this test binary in mock-worker mode
+	wrapper := filepath.Join(dir, "mock-worker.sh")
+	script := "#!/bin/sh\nexec " + os.Args[0] + " -test.run=^TestHelperMockWorker$ -- \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	pool, err := NewGPUPool(PoolConfig{
+		WorkerBin: wrapper,
+		StateDir:  dir,
+		BindHost:  "127.0.0.1",
+		PortStart: 25100,
+		PortEnd:   25200,
+		Transport: "tcp",
+		GPUs: []GPUSlot{
+			{Index: 0, Name: "card-a", Pool: "desktop", TotalVRAMMB: 20000, MaxNVENC: 32},
+			{Index: 1, Name: "card-b", Pool: "compute", TotalVRAMMB: 8192, MaxNVENC: 8},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewGPUPool: %v", err)
+	}
+	defer pool.ShutdownAll()
+
+	dInfo, err := pool.AcquireLease(LeaseRequest{SandboxID: 101, VRAMQuotaMB: 1024, Pool: "desktop"})
+	if err != nil {
+		t.Fatalf("AcquireLease desktop: %v", err)
+	}
+	if dInfo.GPUIndex != 0 || dInfo.Pool != "desktop" {
+		t.Fatalf("desktop lease landed on wrong GPU: %+v", dInfo)
+	}
+
+	cInfo, err := pool.AcquireLease(LeaseRequest{SandboxID: 100101, VRAMQuotaMB: 8192, Pool: "compute"})
+	if err != nil {
+		t.Fatalf("AcquireLease compute: %v", err)
+	}
+	if cInfo.GPUIndex != 1 || cInfo.Pool != "compute" {
+		t.Fatalf("compute lease landed on wrong GPU: %+v", cInfo)
+	}
+
+	// Same SandboxID as desktop lease MUST NOT bypass pool tag isolation
+	if _, err := pool.AcquireLease(LeaseRequest{SandboxID: 101, VRAMQuotaMB: 1024, Pool: "compute"}); !errors.Is(err, ErrInvalidReq) {
+		t.Fatalf("expected ErrInvalidReq when reusing desktop SandboxID on compute pool, got: %v", err)
+	}
+
+	// Second compute lease MUST be honestly rejected (ErrNoCapacity), NEVER spilled onto desktop GPU 0
+	if _, err := pool.AcquireLease(LeaseRequest{SandboxID: 100102, VRAMQuotaMB: 4096, Pool: "compute"}); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("expected ErrNoCapacity when compute pool full, got: %v", err)
+	}
+
+	// Default unlabelled request must stay on desktop GPU 0, not compute GPU 1
+	dInfo2, err := pool.AcquireLease(LeaseRequest{SandboxID: 102, VRAMQuotaMB: 1024})
+	if err != nil {
+		t.Fatalf("AcquireLease default desktop: %v", err)
+	}
+	if dInfo2.GPUIndex != 0 {
+		t.Fatalf("default lease landed on GPU %d, expected desktop GPU 0", dInfo2.GPUIndex)
+	}
+
+	if err := pool.ReleaseLease(100101); err != nil {
+		t.Fatalf("ReleaseLease compute: %v", err)
+	}
+	cInfo2, err := pool.AcquireLease(LeaseRequest{SandboxID: 100102, VRAMQuotaMB: 4096, Pool: "compute"})
+	if err != nil {
+		t.Fatalf("re-acquire compute after release: %v", err)
+	}
+	if cInfo2.GPUIndex != 1 || cInfo2.Pool != "compute" {
+		t.Fatalf("re-acquired compute landed on wrong GPU: %+v", cInfo2)
 	}
 }

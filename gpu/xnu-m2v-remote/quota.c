@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <pthread.h>
 #include <limits.h>
+#include <string.h>
+#include <time.h>
 #include "quota.h"
 
 static pthread_mutex_t g_qmu = PTHREAD_MUTEX_INITIALIZER;
@@ -144,4 +146,117 @@ void vram_quota_get_stats(uint64_t *used, uint64_t *quota, uint64_t *peak, uint6
     if (peak)    *peak    = g_vram_peak;
     if (rejects) *rejects = g_vram_rejects;
     pthread_mutex_unlock(&g_qmu);
+}
+
+/* ---- Layer 2: Same-card Compute QoS Guardrail ---- */
+
+#define QOS_BUCKETS 10 /* 10 x 100ms = 1.0s sliding window */
+
+static pthread_mutex_t g_cmu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_compute_budget_us = 0;       /* 0 = unlimited (Compute Pool Card B) */
+static uint64_t g_max_dispatch_groups = 0;     /* 0 = unlimited */
+static uint64_t g_comp_dispatches = 0;
+static uint64_t g_comp_time_us_total = 0;
+static uint64_t g_comp_throttle_events = 0;
+static uint64_t g_comp_dispatch_rejects = 0;
+static uint32_t g_comp_upgrade_hint = 0;
+static uint64_t g_bucket_us[QOS_BUCKETS];
+static uint64_t g_bucket_tick[QOS_BUCKETS];
+
+static uint64_t qos_now_tick100ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 10ull + (uint64_t)(ts.tv_nsec / 100000000L);
+}
+
+static uint64_t qos_window_us_locked(uint64_t now_tick) {
+    uint64_t sum = 0;
+    for (int i = 0; i < QOS_BUCKETS; i++) {
+        if (g_bucket_tick[i] > 0 && now_tick >= g_bucket_tick[i] && (now_tick - g_bucket_tick[i]) < QOS_BUCKETS) {
+            sum += g_bucket_us[i];
+        }
+    }
+    return sum;
+}
+
+void compute_qos_init(uint64_t budget_ms_per_sec, uint64_t max_dispatch_groups) {
+    pthread_mutex_lock(&g_cmu);
+    g_compute_budget_us = budget_ms_per_sec * 1000ull;
+    g_max_dispatch_groups = max_dispatch_groups;
+    g_comp_dispatches = 0;
+    g_comp_time_us_total = 0;
+    g_comp_throttle_events = 0;
+    g_comp_dispatch_rejects = 0;
+    g_comp_upgrade_hint = 0;
+    memset(g_bucket_us, 0, sizeof g_bucket_us);
+    memset(g_bucket_tick, 0, sizeof g_bucket_tick);
+    pthread_mutex_unlock(&g_cmu);
+}
+
+bool compute_qos_check_dispatch(uint64_t total_groups) {
+    pthread_mutex_lock(&g_cmu);
+    if (g_max_dispatch_groups > 0 && total_groups > g_max_dispatch_groups) {
+        g_comp_dispatch_rejects++;
+        g_comp_upgrade_hint = 1;
+        pthread_mutex_unlock(&g_cmu);
+        return false;
+    }
+    g_comp_dispatches++;
+    pthread_mutex_unlock(&g_cmu);
+    return true;
+}
+
+uint64_t compute_qos_budget_us(void) {
+    pthread_mutex_lock(&g_cmu);
+    uint64_t b = g_compute_budget_us;
+    pthread_mutex_unlock(&g_cmu);
+    return b;
+}
+
+uint32_t compute_qos_before_submit(void) {
+    pthread_mutex_lock(&g_cmu);
+    if (g_compute_budget_us == 0) {
+        pthread_mutex_unlock(&g_cmu);
+        return 0;
+    }
+    uint64_t now = qos_now_tick100ms();
+    uint64_t used = qos_window_us_locked(now);
+    uint32_t backoff_ms = 0;
+    if (used >= g_compute_budget_us) {
+        uint64_t over_ms = (used - g_compute_budget_us) / 1000ull;
+        backoff_ms = (uint32_t)(25ull + over_ms / 2ull);
+        if (backoff_ms > 120u) backoff_ms = 120u;
+        g_comp_throttle_events++;
+        if (g_comp_throttle_events >= 2) g_comp_upgrade_hint = 1;
+    }
+    pthread_mutex_unlock(&g_cmu);
+    return backoff_ms;
+}
+
+void compute_qos_record_exec(uint64_t elapsed_us) {
+    if (!elapsed_us) elapsed_us = 1;
+    pthread_mutex_lock(&g_cmu);
+    uint64_t now = qos_now_tick100ms();
+    int idx = (int)(now % QOS_BUCKETS);
+    if (g_bucket_tick[idx] != now) {
+        g_bucket_tick[idx] = now;
+        g_bucket_us[idx] = 0;
+    }
+    g_bucket_us[idx] += elapsed_us;
+    g_comp_time_us_total += elapsed_us;
+    pthread_mutex_unlock(&g_cmu);
+}
+
+void compute_qos_get_stats(uint64_t *dispatches, uint64_t *time_us_total,
+                           uint64_t *time_us_window, uint64_t *throttle_events,
+                           uint64_t *dispatch_rejects, uint32_t *upgrade_hint) {
+    pthread_mutex_lock(&g_cmu);
+    uint64_t now = qos_now_tick100ms();
+    if (dispatches)       *dispatches       = g_comp_dispatches;
+    if (time_us_total)    *time_us_total    = g_comp_time_us_total;
+    if (time_us_window)   *time_us_window   = qos_window_us_locked(now);
+    if (throttle_events)  *throttle_events  = g_comp_throttle_events;
+    if (dispatch_rejects) *dispatch_rejects = g_comp_dispatch_rejects;
+    if (upgrade_hint)     *upgrade_hint     = g_comp_upgrade_hint;
+    pthread_mutex_unlock(&g_cmu);
 }

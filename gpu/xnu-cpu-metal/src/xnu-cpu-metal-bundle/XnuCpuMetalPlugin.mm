@@ -40,6 +40,7 @@
 /* Optional Phase 1 remote GPU pool extension hooks (resolved dynamically from libxnu_m2v) */
 struct XcmRemoteExt {
     uint64_t (*caps)(void);
+    uint32_t (*lane)(void);
     bool (*surface_publish)(Xm2vTexture *, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint64_t);
     Xm2vTexture *(*surface_import)(Xm2vDevice *, uint32_t, uint32_t, uint64_t, const Xm2vTextureDesc *);
     bool (*surface_unpublish)(uint32_t, uint32_t, uint64_t);
@@ -57,6 +58,7 @@ static const XcmRemoteExt &xcmRemoteExt() {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         ext.caps = (uint64_t (*)(void))dlsym(RTLD_DEFAULT, "xm2v_remote_caps");
+        ext.lane = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "xm2v_remote_lane");
         ext.surface_publish = (bool (*)(Xm2vTexture *, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint64_t))dlsym(RTLD_DEFAULT, "xm2v_remote_surface_publish");
         ext.surface_import = (Xm2vTexture *(*)(Xm2vDevice *, uint32_t, uint32_t, uint64_t, const Xm2vTextureDesc *))dlsym(RTLD_DEFAULT, "xm2v_remote_surface_import");
         ext.surface_unpublish = (bool (*)(uint32_t, uint32_t, uint64_t))dlsym(RTLD_DEFAULT, "xm2v_remote_surface_unpublish");
@@ -71,6 +73,12 @@ static uint64_t xcmRemoteCaps() {
     const auto &e = xcmRemoteExt();
     return e.caps ? e.caps() : 0;
 }
+static uint32_t xcmRemoteLane() {
+    const auto &e = xcmRemoteExt();
+    return e.lane ? e.lane() : 0u;
+}
+static const uint32_t kXcmMetaHasLane  = (1u << 4);
+static const uint32_t kXcmMetaLaneMask = 0x0fu;
 static bool xcmForceReadback() {
     static std::atomic<uint64_t> lastCheck{0};
     static std::atomic<bool> cached{false};
@@ -684,7 +692,8 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
             uint32_t sid = IOSurfaceGetID(_iosurface);
             if (sid && xcmRemoteExt().surface_publish(_handle, sid, (uint32_t)_iosurfacePlane, gen,
                                                       (uint32_t)_width, (uint32_t)_height, (uint64_t)_pixelFormat)) {
-                XcmRemoteSurfaceMeta meta = { IOSurfaceGetSeed(_iosurface), 0, gen };
+                uint32_t metaFlags = kXcmMetaHasLane | (xcmRemoteLane() & kXcmMetaLaneMask);
+                XcmRemoteSurfaceMeta meta = { IOSurfaceGetSeed(_iosurface), metaFlags, gen };
                 CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)&meta, sizeof(meta));
                 if (data) {
                     CFStringRef mkey = xcmRemoteMetaKeyForPlane(_iosurfacePlane);
@@ -731,6 +740,13 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
                             (unsigned long)_width, (unsigned long)_height, bpr, ok, nz, bpr * _height,
                             ok ? "ok" : xm2v_last_error());
                 }
+            }
+            /* Clear stale same-card zero-readback metadata when writing pixels via CPU
+             * shared memory (e.g., cross-card fallback from Compute Card B -> Desktop Card A). */
+            CFStringRef staleKey = xcmRemoteMetaKeyForPlane(_iosurfacePlane);
+            if (staleKey) {
+                IOSurfaceRemoveValue(_iosurface, staleKey);
+                CFRelease(staleKey);
             }
             IOSurfaceUnlock(_iosurface, 0, nullptr);
             _iosurfaceSeed = IOSurfaceGetSeed(_iosurface);
@@ -3352,7 +3368,17 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
                     XcmRemoteSurfaceMeta meta = {};
                     CFDataGetBytes((CFDataRef)mref, CFRangeMake(0, sizeof(meta)), (UInt8 *)&meta);
                     uint32_t curSeed = IOSurfaceGetSeed(surface);
-                    if (curSeed == meta.seed && meta.gpu_gen != 0) {
+                    bool laneOk = !(meta.flags & kXcmMetaHasLane) ||
+                                  ((meta.flags & kXcmMetaLaneMask) == (xcmRemoteLane() & kXcmMetaLaneMask));
+                    if (!laneOk) {
+                        static int sCrossLaneReadWarn = 0;
+                        if (sCrossLaneReadWarn < 5) {
+                            sCrossLaneReadWarn++;
+                            fprintf(stderr, "XCM: cross-card IOSurface import skipped (producer lane=%u != local lane=%u); falling back to CPU IOSurface\n",
+                                    meta.flags & kXcmMetaLaneMask, xcmRemoteLane() & kXcmMetaLaneMask);
+                        }
+                    }
+                    if (laneOk && curSeed == meta.seed && meta.gpu_gen != 0) {
                         MTLTextureDescriptor *rcopy = [desc copy];
                         rcopy.storageMode = MTLStorageModeShared;
                         Xm2vTextureDesc td;

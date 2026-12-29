@@ -15,6 +15,11 @@
 #define XM2V_CAP_SHARED_EVENT_XPROC   (1ull << 3)
 #define XM2V_CAP_ON_DEMAND_SCREENSHOT (1ull << 4)
 #define XM2V_CAP_NVENC_ZERO_COPY      (1ull << 5)
+#define XM2V_CAP_DUAL_LANE            (1ull << 6)
+
+/* High-32-bit advisory hint packed into 64-bit command buffer wait status when status >= 4.
+ * Backward-compatible: old clients cast (uint32_t)status to obtain MTLCommandBufferStatus (4 or 5). */
+#define XM2V_CB_HINT_UPGRADE_COMPUTE  (1ull << 32)
 
 #define XM2V_HELLO_FLAG_DIRECT_SINGLE (1u << 0)
 
@@ -36,14 +41,26 @@ enum xm2v_mux_type {
     MUX_CTRL  = 4, /* client_id == 0: sandbox-level control request / response */
 };
 
+/* Logical GPU routing lane packed into bits 8..11 of xm2v_mux_hdr.type_flags.
+ * Backward-compatible: old readers inspect XM2V_MUX_TYPE(tf) == (tf & 0xffu)
+ * and old senders leave upper bits 0 (XM2V_LANE_DESKTOP). */
+enum xm2v_lane {
+    XM2V_LANE_DESKTOP = 0, /* Pool A: high-density desktop GPU (Card A) */
+    XM2V_LANE_COMPUTE = 1, /* Pool B: dedicated/low-density compute GPU (Card B) */
+};
+
 /* 16-byte multiplexing frame header */
 struct xm2v_mux_hdr {
     uint32_t client_id;  /* 0 = control plane; 1..MAX_CLIENTS-1 = Metal clients */
-    uint32_t type_flags; /* low 8 bits = enum xm2v_mux_type */
+    uint32_t type_flags; /* bits 0..7 = xm2v_mux_type; bits 8..11 = xm2v_lane */
     uint64_t len;        /* payload bytes following this header */
 };
 
-#define XM2V_MUX_TYPE(tf) ((tf) & 0xffu)
+#define XM2V_MUX_TYPE(tf)      ((tf) & 0xffu)
+#define XM2V_MUX_LANE_SHIFT    8u
+#define XM2V_MUX_LANE_MASK     0x0fu
+#define XM2V_MUX_LANE(tf)      (((tf) >> XM2V_MUX_LANE_SHIFT) & XM2V_MUX_LANE_MASK)
+#define XM2V_MUX_MAKE_TF(t, l) (((uint32_t)(t) & 0xffu) | (((uint32_t)(l) & XM2V_MUX_LANE_MASK) << XM2V_MUX_LANE_SHIFT))
 
 /* Control-plane opcodes (carried inside MUX_CTRL frames, client_id == 0) */
 enum xm2v_ctrl_op {
@@ -56,6 +73,22 @@ enum xm2v_ctrl_op {
     CTRL_STATS_REQ        = 7,
     CTRL_SET_QUOTA        = 8,
     CTRL_INJECT_HANG      = 9,
+    /* Relay-local dual-lane control opcodes (handled by xm2v-relay --ctrl) */
+    CTRL_PREPARE_COMPUTE  = 100,
+    CTRL_RELEASE_COMPUTE  = 101,
+    CTRL_LANE_STATS       = 102,
+};
+
+struct xm2v_ctrl_lane_stats {
+    uint32_t desktop_connected;
+    uint32_t compute_connected;
+    uint32_t compute_active_clients;
+    uint32_t compute_lease_active;
+    uint64_t compute_attaches;
+    uint64_t compute_releases;
+    uint64_t compute_disconnects;
+    uint64_t desktop_frames;
+    uint64_t compute_frames;
 };
 
 #define XM2V_EXIT_GPU_HANG 86 /* Deterministic exit code when GPU Hang circuit breaker trips */
@@ -197,6 +230,14 @@ struct xm2v_ctrl_stats {
     uint64_t hang_trips;
     uint32_t circuit_tripped;
     uint32_t pad_p3;
+    /* Layer 2: Same-card compute QoS guardrail telemetry */
+    uint64_t compute_dispatches;
+    uint64_t compute_time_us_total;
+    uint64_t compute_time_us_window;
+    uint64_t compute_throttle_events;
+    uint64_t compute_dispatch_rejects;
+    uint32_t compute_upgrade_hint;
+    uint32_t pad_l2;
 };
 
 #endif /* XM2V_MUX_H */
