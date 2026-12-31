@@ -89,6 +89,84 @@ static bool xcmZeroReadbackIOSurfaceEnabled() {
     }
     return enabled != 0 && !xcmForceReadback() && (xcmRemoteCaps() & kXcmCapRemoteIOSurface) != 0;
 }
+static bool xcmIsChromiumGpuProcess() {
+    static bool hit = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSArray<NSString *> *args = [[NSProcessInfo processInfo] arguments];
+        for (NSString *arg in args) {
+            if ([arg isEqualToString:@"--type=gpu-process"]) {
+                hit = true;
+                return;
+            }
+        }
+        const char *prog = getprogname();
+        if (!prog) return;
+        if (strstr(prog, "Chrome Helper") != nullptr ||
+            strstr(prog, "Chromium Helper") != nullptr ||
+            strstr(prog, "Helper (GPU)") != nullptr ||
+            strstr(prog, "Electron Helper") != nullptr) {
+            hit = true;
+        }
+    });
+    return hit;
+}
+static bool xcmProcessRequiresCpuReadback() {
+    static bool required = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *prog = getprogname();
+        if (!prog) return;
+        if (strcmp(prog, "iconservicesagent") == 0 ||
+            strcmp(prog, "com.apple.dock.extra") == 0 ||
+            strncmp(prog, "com.apple.dock.external.extra", 29) == 0 ||
+            strcmp(prog, "com.apple.dock.helper") == 0 ||
+            strcmp(prog, "quicklookd") == 0 ||
+            strcmp(prog, "QuickLookSatellite") == 0 ||
+            strcmp(prog, "qlmanage") == 0 ||
+            strcmp(prog, "screencapture") == 0 ||
+            strcmp(prog, "screencaptureui") == 0 ||
+            strstr(prog, "ThumbnailsAgent") != nullptr) {
+            required = true;
+        }
+    });
+    return required;
+}
+static bool xcmIOSurfaceNameRequiresCpuReadback(CFStringRef name) {
+    if (!name || CFGetTypeID(name) != CFStringGetTypeID()) return false;
+    char buf[128];
+    if (!CFStringGetCString(name, buf, sizeof(buf), kCFStringEncodingUTF8)) return false;
+    return strcmp(buf, "CoreImage") == 0 ||
+           strncmp(buf, "CoreImage", 9) == 0 ||
+           strcmp(buf, "IconRendering") == 0 ||
+           strcmp(buf, "IconServices") == 0 ||
+           strcmp(buf, "ImageIO") == 0 ||
+           strcmp(buf, "CoreGraphics") == 0 ||
+           strcmp(buf, "CGImage") == 0 ||
+           strcmp(buf, "QuickLook") == 0 ||
+           strstr(buf, "ThumbnailsAgent") != nullptr;
+}
+static bool xcmIOSurfaceRequiresCpuReadback(IOSurfaceRef surface) {
+    if (xcmProcessRequiresCpuReadback()) return true;
+    if (!surface) return false;
+    CFTypeRef nameRef = IOSurfaceCopyValue(surface, CFSTR("IOSurfaceName"));
+    if (nameRef) {
+        bool hit = xcmIOSurfaceNameRequiresCpuReadback((CFStringRef)nameRef);
+        CFRelease(nameRef);
+        if (hit) return true;
+    }
+    CFTypeRef cpRef = IOSurfaceCopyValue(surface, CFSTR("CreationProperties"));
+    if (cpRef) {
+        bool hit = false;
+        if (CFGetTypeID(cpRef) == CFDictionaryGetTypeID()) {
+            CFTypeRef cpName = CFDictionaryGetValue((CFDictionaryRef)cpRef, CFSTR("IOSurfaceName"));
+            if (cpName) hit = xcmIOSurfaceNameRequiresCpuReadback((CFStringRef)cpName);
+        }
+        CFRelease(cpRef);
+        if (hit) return true;
+    }
+    return false;
+}
 struct XcmRemoteSurfaceMeta { uint32_t seed; uint32_t flags; uint64_t gpu_gen; };
 static CFStringRef xcmRemoteMetaKeyForPlane(NSUInteger plane) {
     return CFStringCreateWithFormat(kCFAllocatorDefault, nullptr, CFSTR("Xm2vRemoteMeta.%lu"), (unsigned long)plane);
@@ -427,6 +505,7 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     BOOL _iosurfaceSyncedIn;
     BOOL _iosurfaceInPlace;   // the GPU works on the surface's own pages: nothing to copy either way
     BOOL _iosurfaceIsYCbCrBacking;
+    int8_t _iosurfaceCpuReadbackPolicy; // 0 = unknown, 1 = force CPU readback, -1 = zero-readback allowed
     BOOL _displayFenced;
     uint64_t _displayFenceChecked;
     BOOL _remoteSurfaceShared;
@@ -676,10 +755,26 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
         }
     }
 }
+- (BOOL)iosurfaceRequiresCpuReadback {
+    if (_iosurfaceCpuReadbackPolicy == 0) {
+        _iosurfaceCpuReadbackPolicy = xcmIOSurfaceRequiresCpuReadback(_iosurface) ? 1 : -1;
+    }
+    return _iosurfaceCpuReadbackPolicy > 0;
+}
 - (void)syncToIOSurface {
     @synchronized(self) {
         if (!_iosurface || !_handle || _iosurfaceInPlace) return;
-        if (xcmZeroReadbackIOSurfaceEnabled() && xcmRemoteExt().surface_publish) {
+        size_t surfW = IOSurfaceGetPlaneCount(_iosurface) > 0
+            ? IOSurfaceGetWidthOfPlane(_iosurface, _iosurfacePlane)
+            : IOSurfaceGetWidth(_iosurface);
+        size_t surfH = IOSurfaceGetPlaneCount(_iosurface) > 0
+            ? IOSurfaceGetHeightOfPlane(_iosurface, _iosurfacePlane)
+            : IOSurfaceGetHeight(_iosurface);
+        BOOL dimsMatchSurface = (!surfW || _width == surfW) && (!surfH || _height == surfH);
+        if (!_iosurfaceIsYCbCrBacking && IOSurfaceGetPlaneCount(_iosurface) <= 1 &&
+            dimsMatchSurface &&
+            xcmZeroReadbackIOSurfaceEnabled() && xcmRemoteExt().surface_publish &&
+            ![self iosurfaceRequiresCpuReadback]) {
             uint64_t gen = gRemoteSurfaceGen.fetch_add(1, std::memory_order_relaxed);
             uint32_t sid = IOSurfaceGetID(_iosurface);
             if (sid && xcmRemoteExt().surface_publish(_handle, sid, (uint32_t)_iosurfacePlane, gen,
@@ -2854,7 +2949,10 @@ static uint64_t xcmDev_registryID(id, SEL) { return gRegistryID; }
 static BOOL xcmDev_isLowPower(id, SEL) { return NO; }
 static BOOL xcmDev_isHeadless(id, SEL) { return NO; }
 static BOOL xcmDev_isRemovable(id, SEL) { return NO; }
-static BOOL xcmDev_hasUnifiedMemory(id, SEL) { return YES; }
+static BOOL xcmDev_hasUnifiedMemory(id, SEL) {
+    if (xcmIsChromiumGpuProcess() && xcmRemoteCaps() != 0) return NO;
+    return YES;
+}
 static NSUInteger xcmDev_maxBufferLength(id, SEL) {
     if (gCapsKnown) return (NSUInteger)gCaps.maxBufferLength;
     return gXm2vDevice ? (NSUInteger)xm2v_device_max_buffer_length(gXm2vDevice) : (256 * 1024 * 1024);
@@ -2907,10 +3005,12 @@ static bool xcmBridgeSupportsFamily(int64_t family) {
 }
 static BOOL xcmDev_supportsFamily(id, SEL, MTLGPUFamily family) {
     if (xcmBridgeSupportsFamily((int64_t)family)) return YES;
-    // Report Apple1/Apple2, Mac1/Mac2, Common1..3 so QuartzCore enables framebuffer fetch (programmable blending)
-    // and standard macOS/Apple GPU paths that lavapipe + metal2vulkan support.
+    // Report Apple1/Apple2 for QuartzCore/WindowServer programmable blending,
+    // but NOT for Chromium/ANGLE GPU helpers on discrete GPUs so ANGLE uses
+    // standard discrete Mac2 render-target ping-pong instead of undefined in-place reads.
     switch ((int64_t)family) {
         case 1001: case 1002:             // MTLGPUFamilyApple1..Apple2
+            return xcmIsChromiumGpuProcess() ? NO : YES;
         case 2001: case 2002:             // MTLGPUFamilyMac1..Mac2
         case 3001: case 3002: case 3003:  // MTLGPUFamilyCommon1..Common3
             return YES;
@@ -3373,6 +3473,16 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
                                 return rtex;
                             }
                             xm2v_texture_release(imp);
+                        } else {
+                            static std::atomic<int> sImportMissLogs{0};
+                            if (sImportMissLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                                os_log_error(OS_LOG_DEFAULT,
+                                             "XnuCpuMetal: surface_import miss prog=%{public}s sid=%u plane=%lu tex=%lux%lu surf=%zux%zu fmt=%lu gen=%llu",
+                                             getprogname() ?: "?", IOSurfaceGetID(surface), (unsigned long)plane,
+                                             (unsigned long)desc.width, (unsigned long)desc.height,
+                                             IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface),
+                                             (unsigned long)desc.pixelFormat, (unsigned long long)meta.gpu_gen);
+                            }
                         }
                     }
                 }
